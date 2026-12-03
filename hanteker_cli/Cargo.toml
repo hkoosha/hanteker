@@ -1,6 +1,6 @@
 [package]
 name = "hanteker_cli"
-description = "CLI tool to interface with Hantek handheld osilloscope (Hantek 2D42 and 2D72)"
+description = "CLI tool to interface with Hantek 2xx2 handheld oscilloscopes (2C42, 2C72, 2D42, 2D72)"
 version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0"
