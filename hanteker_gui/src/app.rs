@@ -85,6 +85,8 @@ pub struct HantekerApp {
     cursors_time: [f32; 2],
     cursors_level_on: bool,
     cursors_level: [f32; 2],
+    /// Draw a curve through the samples where they are far apart.
+    smooth: bool,
 
     dmm_mode: DmmMode,
     /// The mode was chosen here and the device has not been told yet.
@@ -126,6 +128,7 @@ impl HantekerApp {
             cursors_time: [-2.0, 2.0],
             cursors_level_on: false,
             cursors_level: [-1.0, 1.0],
+            smooth: true,
             error: None,
             dmm_mode: DmmMode::DcV,
             dmm_mode_pending: false,
@@ -884,6 +887,7 @@ impl HantekerApp {
                 time_div: settings.time_offset_div,
                 cursors_time: self.cursors_time_on.then_some(self.cursors_time),
                 cursors_level: self.cursors_level_on.then_some(self.cursors_level),
+                smooth: self.smooth,
                 caption: &caption,
                 state,
                 state_color,
@@ -939,6 +943,12 @@ impl HantekerApp {
                     ui.label(format!("1/Δt {}", format_si(1.0 / delta.abs(), "Hz")));
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut self.smooth, "Smooth").on_hover_text(
+                    "Below 500 ns per division the samples are far apart. This draws the \
+                     curve sin(x)/x interpolation puts through them, not straight lines.",
+                );
+            });
         });
 
         ui.horizontal(|ui| {

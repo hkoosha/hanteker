@@ -28,7 +28,11 @@ click centres them.
 
 Below 500 ns per division the device samples no faster, every 4 ns: there
 are fewer samples on the screen the faster the time base, down to fifteen at
-5 ns. They are joined by straight lines.
+5 ns. Each is marked with a dot once they are far enough apart. With `Smooth`
+on the curve between them is the one sin(x)/x interpolation gives, which is
+what the signal was if it had nothing at 125 MHz and above; with it off they
+are joined by straight lines. The measurements are taken from the samples
+either way.
 
 Below the screen are measurements taken from the captured samples: voltages,
 and frequency, period and duty cycle if the screen holds a whole period.
