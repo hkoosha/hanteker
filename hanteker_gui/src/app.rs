@@ -14,7 +14,7 @@ use crate::settings::{
 };
 
 /// Choices for how much to capture, in horizontal divisions around the
-/// trigger point. The device sends less than 1000 samples per second, so a
+/// centre of the screen. The device sends less than 1000 samples per second, so a
 /// wider window means a slower display. Its screen is 12 divisions wide.
 const WINDOW_CHOICES: [usize; 5] = [2, 4, 6, 8, 12];
 
@@ -136,6 +136,8 @@ impl HantekerApp {
                     self.link = Link::Connected(info);
                     // Show what the device is set to. If that is not known,
                     // make the device match what is shown instead.
+                    // Connecting switches the device to the scope.
+                    self.settings.function = DeviceFunction::Scope;
                     self.applied = raw.map(|raw| {
                         self.settings.apply_raw(&raw);
                         self.settings.clone()
@@ -174,14 +176,13 @@ impl HantekerApp {
                     self.dmm_reading = Some(reading);
                 }
                 Event::Settings(raw) => {
-                    // Moving a channel moves its trigger level along. Take
-                    // that over, unless the user is changing the level.
-                    if let Some(applied) = &mut self.applied {
-                        if self.settings.trigger_level_div == applied.trigger_level_div {
-                            let level = Settings::trigger_level_div_of(&raw);
-                            self.settings.trigger_level_div = level;
-                            applied.trigger_level_div = level;
-                        }
+                    // Follow what was changed on the device itself, with its
+                    // controls or as a consequence of a change made here:
+                    // moving a channel moves its trigger level along. Not
+                    // while a change made here is still on its way, though.
+                    if self.applied.as_ref() == Some(&self.settings) {
+                        self.settings.apply_raw(&raw);
+                        self.applied = Some(self.settings.clone());
                     }
                 }
                 Event::Capture(capture) => {
@@ -223,6 +224,8 @@ impl HantekerApp {
         let actions = self.settings.diff(self.applied.as_ref());
         if !actions.is_empty() {
             self.device.send(Command::Apply(actions));
+        }
+        if self.applied.as_ref() != Some(&self.settings) {
             self.applied = Some(self.settings.clone());
         }
 
@@ -328,7 +331,7 @@ impl HantekerApp {
                 })
                 .response
                 .on_hover_text(
-                    "How much to capture around the trigger point. \
+                    "How much to capture around the centre of the screen. \
                      The device is slow to send data: a narrower window updates faster.",
                 );
 
@@ -634,7 +637,7 @@ impl HantekerApp {
         let mut size = ui.available_size();
         size.y = (size.y - readout_height).max(100.0);
 
-        screen::show(
+        let action = screen::show(
             ui,
             size,
             &ScreenInfo {
@@ -645,11 +648,24 @@ impl HantekerApp {
                     channel: settings.trigger_source,
                     div: settings.trigger_level_div,
                 }),
+                time_div: settings.time_offset_div,
                 caption: &caption,
                 state,
                 state_color,
             },
         );
+
+        // What was dragged on the screen. The sync that follows every frame
+        // sends it to the device.
+        if let Some((channel, div)) = action.channel_offset {
+            self.settings.channels[channel - 1].offset_div = div;
+        }
+        if let Some(div) = action.trigger_level {
+            self.settings.trigger_level_div = div;
+        }
+        if let Some(div) = action.time_div {
+            self.settings.time_offset_div = div;
+        }
 
         self.readout(ui);
     }

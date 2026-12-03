@@ -83,6 +83,9 @@ pub struct ScreenInfo<'a> {
     pub offsets: &'a [Marker],
     /// Trigger level, shown on the right edge.
     pub trigger: Option<Marker>,
+    /// Horizontal position of the trigger point, in divisions from the
+    /// centre, shown on the top edge.
+    pub time_div: f32,
     /// Text in the top left corner.
     pub caption: &'a str,
     /// Text in the top right corner.
@@ -90,11 +93,62 @@ pub struct ScreenInfo<'a> {
     pub state_color: Color32,
 }
 
+/// What the user moved on the screen, in divisions from the centre.
+#[derive(Default)]
+pub struct ScreenAction {
+    /// 1-based channel number and its new position.
+    pub channel_offset: Option<(usize, f32)>,
+    pub trigger_level: Option<f32>,
+    pub time_div: Option<f32>,
+}
+
+/// Half the size of the area around a marker that takes the mouse.
+const HANDLE_REACH: f32 = 9.0;
+
+/// Makes the marker at `at` draggable along one axis. Returns the size to
+/// draw it at and, if the user moved it, the pointer position: `None` in it
+/// stands for a double click, the request to centre the marker.
+fn handle(
+    ui: &egui::Ui,
+    name: impl egui::AsIdSalt,
+    at: Rect,
+    vertical: bool,
+) -> (f32, Option<Option<Pos2>>) {
+    let response = ui
+        .interact(at, ui.scope_id().with(name), Sense::click_and_drag())
+        .on_hover_and_drag_cursor(if vertical {
+            egui::CursorIcon::ResizeVertical
+        } else {
+            egui::CursorIcon::ResizeHorizontal
+        });
+    let scale = if response.hovered() || response.dragged() {
+        1.5
+    } else {
+        1.0
+    };
+    let moved = if response.double_clicked() {
+        Some(None)
+    } else if response.dragged() {
+        response.interact_pointer_pos().map(Some)
+    } else {
+        None
+    };
+    (scale, moved)
+}
+
+/// Positions the device can take are multiples of a unit.
+fn snap(div: f32, limit: f32) -> f32 {
+    ((div * UNITS_PER_DIV).round() / UNITS_PER_DIV).clamp(-limit, limit)
+}
+
 fn color_of(channel: usize) -> Color32 {
     CHANNEL_COLORS[(channel - 1) % CHANNEL_COLORS.len()]
 }
 
-pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) {
+/// Paints the screen. The markers on its edges can be dragged, and double
+/// clicked to centre them.
+pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAction {
+    let mut action = ScreenAction::default();
     let (response, painter) = ui.allocate_painter(size, Sense::hover());
     let outer = response.rect;
     painter.rect_filled(outer, 4.0, BACKGROUND);
@@ -102,13 +156,15 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) {
     // Leave room for the markers on both sides and the captions on top.
     let rect = Rect::from_min_max(outer.min + vec2(18.0, 22.0), outer.max - vec2(18.0, 10.0));
     if rect.width() < 50.0 || rect.height() < 50.0 {
-        return;
+        return action;
     }
     let h_divs = info.h_divs.max(1);
     let div_w = rect.width() / h_divs as f32;
     let div_h = rect.height() / V_DIVS;
     let centre = rect.center();
     let y_of = |div: f32| centre.y - div * div_h;
+    let v_limit = V_DIVS / 2.0;
+    let div_of_y = |y: f32| snap((centre.y - y) / div_h, v_limit);
 
     // Graticule.
     let grid = Stroke::new(1.0, GRID);
@@ -138,15 +194,35 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) {
     if let Some(trigger) = &info.trigger {
         let color = color_of(trigger.channel);
         let y = y_of(trigger.div).clamp(rect.top(), rect.bottom());
+        let x = rect.right() + 3.0;
+        let (scale, moved) = handle(
+            ui,
+            "trigger level",
+            Rect::from_min_max(
+                pos2(rect.right(), y - HANDLE_REACH),
+                pos2(outer.right(), y + HANDLE_REACH),
+            ),
+            true,
+        );
+        if let Some(pos) = moved {
+            action.trigger_level = Some(pos.map_or(0.0, |pos| div_of_y(pos.y)));
+        }
+
         painter.extend(Shape::dashed_line(
             &[pos2(rect.left(), y), pos2(rect.right(), y)],
-            Stroke::new(1.0, color.gamma_multiply(0.45)),
+            Stroke::new(
+                1.0,
+                color.gamma_multiply(if moved.is_some() { 0.9 } else { 0.45 }),
+            ),
             4.0,
             6.0,
         ));
-        let x = rect.right() + 3.0;
         painter.add(Shape::convex_polygon(
-            vec![pos2(x, y), pos2(x + 8.0, y - 5.0), pos2(x + 8.0, y + 5.0)],
+            vec![
+                pos2(x, y),
+                pos2(x + 8.0 * scale, y - 5.0 * scale),
+                pos2(x + 8.0 * scale, y + 5.0 * scale),
+            ],
             color,
             Stroke::NONE,
         ));
@@ -155,28 +231,75 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) {
             Align2::LEFT_CENTER,
             "T",
             FontId::proportional(10.0),
-            color,
+            if scale > 1.0 { BACKGROUND } else { color },
         );
     }
 
-    // The captured samples are centred on the trigger point.
-    painter.add(Shape::convex_polygon(
-        vec![
-            pos2(centre.x, rect.top() - 2.0),
-            pos2(centre.x - 5.0, rect.top() - 10.0),
-            pos2(centre.x + 5.0, rect.top() - 10.0),
-        ],
-        info.trigger.as_ref().map_or(TEXT, |t| color_of(t.channel)),
-        Stroke::NONE,
-    ));
+    // Trigger point.
+    {
+        let color = info.trigger.as_ref().map_or(TEXT, |t| color_of(t.channel));
+        let x = (centre.x + info.time_div * div_w).clamp(rect.left(), rect.right());
+        let (scale, moved) = handle(
+            ui,
+            "trigger point",
+            Rect::from_min_max(
+                pos2(x - HANDLE_REACH, rect.top() - 14.0),
+                pos2(x + HANDLE_REACH, rect.top()),
+            ),
+            false,
+        );
+        if let Some(pos) = moved {
+            action.time_div = Some(pos.map_or(0.0, |pos| {
+                snap((pos.x - centre.x) / div_w, h_divs as f32 / 2.0)
+            }));
+        }
+        if moved.is_some() {
+            painter.vline(
+                x,
+                rect.y_range(),
+                Stroke::new(1.0, color.gamma_multiply(0.6)),
+            );
+        }
+        painter.add(Shape::convex_polygon(
+            vec![
+                pos2(x, rect.top() - 2.0),
+                pos2(x - 5.0 * scale, rect.top() - 2.0 - 8.0 * scale),
+                pos2(x + 5.0 * scale, rect.top() - 2.0 - 8.0 * scale),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+    }
 
     // Channel zero levels.
     for marker in info.offsets {
         let color = color_of(marker.channel);
         let y = y_of(marker.div).clamp(rect.top(), rect.bottom());
         let x = rect.left() - 3.0;
+        let (scale, moved) = handle(
+            ui,
+            ("channel", marker.channel),
+            Rect::from_min_max(
+                pos2(outer.left(), y - HANDLE_REACH),
+                pos2(rect.left(), y + HANDLE_REACH),
+            ),
+            true,
+        );
+        if let Some(pos) = moved {
+            action.channel_offset = Some((marker.channel, pos.map_or(0.0, |pos| div_of_y(pos.y))));
+            painter.extend(Shape::dashed_line(
+                &[pos2(rect.left(), y), pos2(rect.right(), y)],
+                Stroke::new(1.0, color.gamma_multiply(0.6)),
+                2.0,
+                6.0,
+            ));
+        }
         painter.add(Shape::convex_polygon(
-            vec![pos2(x, y), pos2(x - 8.0, y - 5.0), pos2(x - 8.0, y + 5.0)],
+            vec![
+                pos2(x, y),
+                pos2(x - 8.0 * scale, y - 5.0 * scale),
+                pos2(x - 8.0 * scale, y + 5.0 * scale),
+            ],
             color,
             Stroke::NONE,
         ));
@@ -185,7 +308,7 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) {
             Align2::RIGHT_CENTER,
             marker.channel.to_string(),
             FontId::proportional(10.0),
-            color,
+            if scale > 1.0 { BACKGROUND } else { color },
         );
     }
 
@@ -222,4 +345,6 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) {
         FontId::proportional(12.0),
         info.state_color,
     );
+
+    action
 }
