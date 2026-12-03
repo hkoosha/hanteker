@@ -20,6 +20,18 @@ before. `Single` takes one capture and leaves the scope stopped with it, and
 so does `Run` if the trigger mode is `Single`. If the program gets killed
 while running, connect and disconnect once more to unlock the device.
 
+There are keys for what is used most, as long as nothing is being typed in:
+
+| Key | |
+| --- | --- |
+| `Space` | Run or Stop |
+| `S` | Single |
+| `A` | Auto |
+| `←` `→` | Slower or faster time base |
+| `1` `2` | Channel on or off |
+| `Ctrl+S` | Save as CSV |
+| `Ctrl+P` | Save as PNG |
+
 At the slow time bases a capture takes long: the device fills all of its
 memory first, two and a half screens of it, and gives nothing before it is
 done. That is 15 seconds at 500 ms per division and half a minute at one
