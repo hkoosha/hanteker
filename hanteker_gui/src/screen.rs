@@ -20,6 +20,7 @@ const BACKGROUND: Color32 = Color32::from_rgb(0x0b, 0x0f, 0x12);
 const GRID: Color32 = Color32::from_rgb(0x2a, 0x33, 0x3a);
 const AXIS: Color32 = Color32::from_rgb(0x55, 0x63, 0x6e);
 const TEXT: Color32 = Color32::from_rgb(0xc8, 0xd0, 0xd6);
+pub const CURSOR_COLOR: Color32 = Color32::from_rgb(0xe8, 0x8a, 0xd8);
 
 pub struct Trace {
     /// 1-based channel number.
@@ -86,6 +87,10 @@ pub struct ScreenInfo<'a> {
     /// Horizontal position of the trigger point, in divisions from the
     /// centre, shown on the top edge.
     pub time_div: f32,
+    /// Time cursors, in divisions from the centre, if shown.
+    pub cursors_time: Option<[f32; 2]>,
+    /// Voltage cursors, in divisions from the centre, if shown.
+    pub cursors_level: Option<[f32; 2]>,
     /// Text in the top left corner.
     pub caption: &'a str,
     /// Text in the top right corner.
@@ -100,7 +105,14 @@ pub struct ScreenAction {
     pub channel_offset: Option<(usize, f32)>,
     pub trigger_level: Option<f32>,
     pub time_div: Option<f32>,
+    /// Which of the time cursors and its new position.
+    pub cursor_time: Option<(usize, f32)>,
+    /// Which of the voltage cursors and its new position.
+    pub cursor_level: Option<(usize, f32)>,
 }
+
+/// Half the width of the strip along a cursor that takes the mouse.
+const CURSOR_REACH: f32 = 5.0;
 
 /// Half the size of the area around a marker that takes the mouse.
 const HANDLE_REACH: f32 = 9.0;
@@ -146,7 +158,7 @@ fn color_of(channel: usize) -> Color32 {
 }
 
 /// Paints the screen. The markers on its edges can be dragged, and double
-/// clicked to centre them.
+/// clicked to centre them. The cursors can be dragged, too.
 pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAction {
     let mut action = ScreenAction::default();
     let (response, painter) = ui.allocate_painter(size, Sense::hover());
@@ -329,6 +341,76 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAct
             points,
             Stroke::new(1.5, color_of(trace.channel)),
         ));
+    }
+
+    // Cursors: over the traces, and they can be taken anywhere along them.
+    let cursor_stroke = |active: bool| {
+        Stroke::new(
+            1.0,
+            CURSOR_COLOR.gamma_multiply(if active { 1.0 } else { 0.7 }),
+        )
+    };
+    if let Some(cursors) = info.cursors_time {
+        let limit = h_divs as f32 / 2.0;
+        for (idx, div) in cursors.into_iter().enumerate() {
+            let x = (centre.x + div * div_w).clamp(rect.left(), rect.right());
+            let (scale, moved) = handle(
+                ui,
+                ("time cursor", idx),
+                Rect::from_min_max(
+                    pos2(x - CURSOR_REACH, rect.top()),
+                    pos2(x + CURSOR_REACH, rect.bottom()),
+                ),
+                false,
+            );
+            if let Some(Some(pos)) = moved {
+                action.cursor_time = Some((idx, ((pos.x - centre.x) / div_w).clamp(-limit, limit)));
+            }
+            painter.extend(Shape::dashed_line(
+                &[pos2(x, rect.top()), pos2(x, rect.bottom())],
+                cursor_stroke(scale > 1.0),
+                6.0,
+                3.0,
+            ));
+            painter.text(
+                pos2(x + 3.0, rect.bottom() - 2.0),
+                Align2::LEFT_BOTTOM,
+                format!("X{}", idx + 1),
+                FontId::proportional(10.0),
+                CURSOR_COLOR,
+            );
+        }
+    }
+    if let Some(cursors) = info.cursors_level {
+        for (idx, div) in cursors.into_iter().enumerate() {
+            let y = y_of(div).clamp(rect.top(), rect.bottom());
+            let (scale, moved) = handle(
+                ui,
+                ("level cursor", idx),
+                Rect::from_min_max(
+                    pos2(rect.left(), y - CURSOR_REACH),
+                    pos2(rect.right(), y + CURSOR_REACH),
+                ),
+                true,
+            );
+            if let Some(Some(pos)) = moved {
+                action.cursor_level =
+                    Some((idx, ((centre.y - pos.y) / div_h).clamp(-v_limit, v_limit)));
+            }
+            painter.extend(Shape::dashed_line(
+                &[pos2(rect.left(), y), pos2(rect.right(), y)],
+                cursor_stroke(scale > 1.0),
+                6.0,
+                3.0,
+            ));
+            painter.text(
+                pos2(rect.right() - 3.0, y - 1.0),
+                Align2::RIGHT_BOTTOM,
+                format!("Y{}", idx + 1),
+                FontId::proportional(10.0),
+                CURSOR_COLOR,
+            );
+        }
     }
 
     painter.text(

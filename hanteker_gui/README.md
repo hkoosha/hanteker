@@ -24,3 +24,7 @@ click centres them.
 
 Below the screen are measurements taken from the captured samples: voltages,
 and frequency, period and duty cycle if the screen holds a whole period.
+
+`Time cursors` and `Voltage cursors` put two cursors each on the screen, to
+drag where needed. Times are read from the trigger point, voltages in the
+scale of each channel.
