@@ -14,11 +14,6 @@ use crate::settings::{
     H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, V_DIVS,
 };
 
-/// Choices for how much to capture, in horizontal divisions around the
-/// centre of the screen. The device sends less than 1000 samples per second, so a
-/// wider window means a slower display. Its screen is 12 divisions wide.
-const WINDOW_CHOICES: [usize; 5] = [2, 4, 6, 8, 12];
-
 const OK_COLOR: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x6a);
 const WARN_COLOR: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x30);
 const ERROR_COLOR: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x4f);
@@ -67,8 +62,6 @@ pub struct HantekerApp {
     applied: Option<Settings>,
     awg: AwgSettings,
 
-    /// Width of the captured window, in horizontal divisions.
-    window_divs: usize,
     mode: AcquireMode,
     sent_acquire: Option<Acquire>,
     waiting: bool,
@@ -77,8 +70,14 @@ pub struct HantekerApp {
     error: Option<String>,
 
     dmm_mode: DmmMode,
-    /// The mode the device was told to use, while the multimeter is read.
-    sent_dmm: Option<DmmMode>,
+    /// The mode was chosen here and the device has not been told yet.
+    dmm_mode_pending: bool,
+    /// Whether the device was told to keep reading the multimeter.
+    sent_dmm_read: Option<bool>,
+    /// The function `mode` was chosen for: a change of function stops.
+    run_function: DeviceFunction,
+    /// Whether the window had the focus and the pointer in the last frame.
+    attention: (bool, bool),
     dmm_mode_changed: Instant,
     dmm_reading: Option<DmmReading>,
     dmm_stats: DmmStats,
@@ -99,14 +98,16 @@ impl HantekerApp {
             settings: Settings::default(),
             applied: None,
             awg: AwgSettings::default(),
-            window_divs: 6,
             mode: AcquireMode::Stop,
             sent_acquire: None,
             waiting: false,
             traces: Vec::new(),
             error: None,
             dmm_mode: DmmMode::DcV,
-            sent_dmm: None,
+            dmm_mode_pending: false,
+            sent_dmm_read: None,
+            run_function: DeviceFunction::Scope,
+            attention: (false, false),
             dmm_mode_changed: Instant::now(),
             dmm_reading: None,
             dmm_stats: DmmStats::default(),
@@ -125,7 +126,7 @@ impl HantekerApp {
         self.error = None;
         self.link = Link::Connecting;
         self.sent_acquire = None;
-        self.sent_dmm = None;
+        self.sent_dmm_read = None;
         self.device.send(Command::Connect);
     }
 
@@ -154,7 +155,7 @@ impl HantekerApp {
                     self.link = Link::Disconnected;
                     self.mode = AcquireMode::Stop;
                     self.sent_acquire = None;
-                    self.sent_dmm = None;
+                    self.sent_dmm_read = None;
                     self.dmm_reading = None;
                     self.waiting = false;
                 }
@@ -162,11 +163,10 @@ impl HantekerApp {
                     // Follow a change of mode made on the device.
                     if let Some(mode) = reading.mode {
                         if mode != self.dmm_mode
-                            && self.sent_dmm == Some(self.dmm_mode)
+                            && !self.dmm_mode_pending
                             && self.dmm_mode_changed.elapsed() > DMM_MODE_SETTLE
                         {
                             self.dmm_mode = mode;
-                            self.sent_dmm = Some(mode);
                             self.dmm_stats = DmmStats::default();
                         }
                     }
@@ -235,6 +235,19 @@ impl HantekerApp {
         }
     }
 
+    /// Reads the device back when the user turns to the window: it may have
+    /// been changed with its own controls meanwhile. That is not done all
+    /// the time because the device throws away the first key pressed on it
+    /// after every command it gets.
+    fn sync_on_attention(&mut self, ctx: &egui::Context) {
+        let attention = ctx.input(|input| (input.focused, input.pointer.has_pointer()));
+        let turned_to = (attention.0 && !self.attention.0) || (attention.1 && !self.attention.1);
+        self.attention = attention;
+        if turned_to && self.connected() {
+            self.device.send(Command::Sync);
+        }
+    }
+
     /// Sends whatever changed in the UI to the device.
     fn sync(&mut self) {
         if !self.connected() {
@@ -249,23 +262,35 @@ impl HantekerApp {
             self.applied = Some(self.settings.clone());
         }
 
-        let dmm = (self.settings.function == DeviceFunction::DMM).then_some(self.dmm_mode);
-        if self.sent_dmm != dmm {
-            self.device.send(Command::Dmm(dmm));
-            self.sent_dmm = dmm;
+        // Run is for the function it was pressed in.
+        if self.settings.function != self.run_function {
+            self.run_function = self.settings.function.clone();
+            self.mode = AcquireMode::Stop;
+        }
+        let dmm = self.settings.function == DeviceFunction::DMM;
+
+        if dmm && self.dmm_mode_pending {
+            let mode = self.dmm_mode;
+            self.device.send(Command::Apply(vec![Box::new(move |d| {
+                d.set_dmm_mode(mode)
+            })]));
+            self.dmm_mode_pending = false;
             self.dmm_mode_changed = Instant::now();
+            self.dmm_stats = DmmStats::default();
+        }
+        let dmm_read = dmm && self.mode == AcquireMode::Run;
+        if self.sent_dmm_read != Some(dmm_read) {
+            self.device.send(Command::Dmm(dmm_read));
+            self.sent_dmm_read = Some(dmm_read);
             self.dmm_stats = DmmStats::default();
             self.dmm_reading = None;
         }
 
-        // The scope only captures while it is the scope.
-        if self.settings.function != DeviceFunction::Scope {
-            self.mode = AcquireMode::Stop;
-        }
         let acquire = Acquire {
-            mode: self.mode,
+            mode: if dmm { AcquireMode::Stop } else { self.mode },
             channels: self.settings.enabled_channels(),
-            samples: self.window_divs * SAMPLES_PER_DIV,
+            // The whole screen of the device.
+            samples: H_DIVS as usize * SAMPLES_PER_DIV,
         };
         if self.sent_acquire.as_ref() != Some(&acquire) {
             self.device.send(Command::Acquire(acquire.clone()));
@@ -315,9 +340,14 @@ impl HantekerApp {
 
             ui.separator();
 
+            // Run captures with the scope and reads the multimeter.
+            let scope = self.settings.function == DeviceFunction::Scope;
             let can_acquire = self.connected()
-                && self.settings.function == DeviceFunction::Scope
-                && !self.settings.enabled_channels().is_empty();
+                && match self.settings.function {
+                    DeviceFunction::Scope => !self.settings.enabled_channels().is_empty(),
+                    DeviceFunction::DMM => true,
+                    DeviceFunction::AWG => false,
+                };
             ui.add_enabled_ui(can_acquire, |ui| {
                 let running = self.mode == AcquireMode::Run;
                 let label = if running { "Stop" } else { "Run" };
@@ -332,7 +362,7 @@ impl HantekerApp {
                     };
                 }
                 if ui
-                    .add_enabled(!running, egui::Button::new("Single"))
+                    .add_enabled(!running && scope, egui::Button::new("Single"))
                     .clicked()
                 {
                     // Make sure the request is seen as a new one.
@@ -340,26 +370,6 @@ impl HantekerApp {
                     self.mode = AcquireMode::Single;
                 }
             });
-
-            ui.separator();
-            ui.label("Window");
-            egui::ComboBox::from_id_salt("window")
-                .width(70.0)
-                .selected_text(format!("{} div", self.window_divs))
-                .show_ui(ui, |ui| {
-                    for choice in WINDOW_CHOICES {
-                        ui.selectable_value(
-                            &mut self.window_divs,
-                            choice,
-                            format!("{} div", choice),
-                        );
-                    }
-                })
-                .response
-                .on_hover_text(
-                    "How much to capture around the centre of the screen. \
-                     The device is slow to send data: a narrower window updates faster.",
-                );
 
             if self.mode == AcquireMode::Run {
                 ui.separator();
@@ -624,6 +634,34 @@ impl HantekerApp {
         }
     }
 
+    /// Says why nothing moves while stopped, and what Run does.
+    fn stopped_banner(&self, ui: &mut egui::Ui) {
+        if !self.connected() || self.mode != AcquireMode::Stop {
+            return;
+        }
+        let run = match self.settings.function {
+            DeviceFunction::Scope => "capture",
+            DeviceFunction::DMM => "read the multimeter",
+            DeviceFunction::AWG => return,
+        };
+        egui::Frame::new()
+            .fill(WARN_COLOR.gamma_multiply(0.15))
+            .stroke(egui::Stroke::new(1.0, WARN_COLOR.gamma_multiply(0.6)))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Stopped.").strong().color(WARN_COLOR));
+                    ui.label(format!(
+                        "The device is free to use by its own keys. Press Run to {run} \
+                         here: that locks its keys and its screen until Stop."
+                    ));
+                });
+            });
+        ui.add_space(6.0);
+    }
+
     fn scope(&mut self, ui: &mut egui::Ui) {
         let settings = &self.settings;
 
@@ -656,7 +694,7 @@ impl HantekerApp {
         // Show as many divisions as the data on screen covers.
         let h_divs = match self.traces.first() {
             Some(trace) if !trace.divs.is_empty() => trace.divs.len() / SAMPLES_PER_DIV,
-            _ => self.window_divs,
+            _ => H_DIVS as usize,
         };
 
         let readout_height = 24.0 * self.traces.len().max(1) as f32;
@@ -700,7 +738,12 @@ impl HantekerApp {
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             for mode in DmmMode::my_iter() {
-                ui.selectable_value(&mut self.dmm_mode, mode, dmm_mode_label(mode));
+                if ui
+                    .selectable_value(&mut self.dmm_mode, mode, dmm_mode_label(mode))
+                    .clicked()
+                {
+                    self.dmm_mode_pending = true;
+                }
             }
         });
 
@@ -812,7 +855,7 @@ impl HantekerApp {
                     }
                     None => {
                         ui.weak("Freq —").on_hover_text(
-                            "Needs at least one whole period of the signal in the window.",
+                            "Needs at least one whole period of the signal on the screen.",
                         );
                     }
                 }
@@ -824,6 +867,7 @@ impl HantekerApp {
 impl eframe::App for HantekerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.sync_on_attention(ui.ctx());
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
@@ -842,9 +886,12 @@ impl eframe::App for HantekerApp {
                 .exact_size(300.0)
                 .show(ui, |ui| self.controls(ui));
         }
-        egui::CentralPanel::default().show(ui, |ui| match self.settings.function {
-            DeviceFunction::DMM => self.dmm_view(ui),
-            _ => self.scope(ui),
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.stopped_banner(ui);
+            match self.settings.function {
+                DeviceFunction::DMM => self.dmm_view(ui),
+                _ => self.scope(ui),
+            }
         });
 
         self.sync();

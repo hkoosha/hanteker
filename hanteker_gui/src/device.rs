@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use hanteker_lib::device::cfg::{DeviceFunction, DmmMode};
+use hanteker_lib::device::cfg::DeviceFunction;
 use hanteker_lib::device::usb::HantekUsbError;
 use hanteker_lib::models::hantek2d42::{DmmReading, Hantek2D42, Hantek2D42Error, RawScopeSettings};
 use log::{debug, warn};
@@ -15,13 +15,12 @@ use crate::settings::Action;
 const USB_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Pause between attempts while the device has nothing captured.
 const WAIT_DELAY: Duration = Duration::from_millis(30);
-/// Pause between captures. The device stops its own acquisition for as long
-/// as a capture is transferred, and is hardly usable by its own controls
-/// without some time in between.
-const CAPTURE_GAP: Duration = Duration::from_millis(400);
 /// Pause between multimeter readings; the meter itself updates a few times
 /// per second.
 const DMM_POLL: Duration = Duration::from_millis(200);
+/// How often to ask the device what was changed on it while it is talked to
+/// anyway. It has no way to tell by itself.
+const IDLE_POLL: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AcquireMode {
@@ -44,9 +43,10 @@ pub enum Command {
     Disconnect,
     Apply(Vec<Action>),
     Acquire(Acquire),
-    /// Set the multimeter mode and keep reading the multimeter, or stop
-    /// reading it.
-    Dmm(Option<DmmMode>),
+    /// Keep reading the multimeter, with the device locked, or stop that.
+    Dmm(bool),
+    /// Read the function and the settings back from the device.
+    Sync,
 }
 
 pub struct Capture {
@@ -78,26 +78,41 @@ pub enum Event {
 }
 
 pub struct DeviceHandle {
-    tx: Sender<Command>,
+    tx: Option<Sender<Command>>,
     rx: Receiver<Event>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for DeviceHandle {
+    /// Waits until the device is left in order: out of remote control, the
+    /// scope running or stopped as it was.
+    fn drop(&mut self) {
+        // Ends the thread.
+        self.tx = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl DeviceHandle {
     pub fn spawn(ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("hantek-usb".to_string())
             .spawn(move || Worker::new(cmd_rx, event_tx, ctx).run())
             .expect("failed to spawn the device thread");
         Self {
-            tx: cmd_tx,
+            tx: Some(cmd_tx),
             rx: event_rx,
+            thread: Some(thread),
         }
     }
 
     pub fn send(&self, command: Command) {
-        if self.tx.send(command).is_err() {
+        let sent = self.tx.as_ref().is_some_and(|tx| tx.send(command).is_ok());
+        if !sent {
             warn!("device thread is gone");
         }
     }
@@ -116,8 +131,11 @@ struct Worker {
     acquire: Acquire,
     /// Settings were changed and not read back yet.
     readback_pending: bool,
-    /// When the next capture of a running acquisition is due.
-    next_capture: Instant,
+    /// When to read the function and the settings back if nothing else does.
+    next_poll: Instant,
+    /// The device is locked while acquiring: it leaves its keys and its
+    /// screen alone then, and sends captures about a hundred times as fast.
+    locked: bool,
     /// Whether the scope itself was running before acquisition began.
     was_running: bool,
     /// Keep reading the multimeter.
@@ -191,7 +209,8 @@ impl Worker {
                 samples: 0,
             },
             readback_pending: false,
-            next_capture: Instant::now(),
+            next_poll: Instant::now(),
+            locked: false,
             was_running: true,
             dmm: false,
             dmm_failing: false,
@@ -212,19 +231,11 @@ impl Worker {
         loop {
             // Idle: block until told what to do. Otherwise go on with the
             // work as soon as nothing is queued, or when its time has come.
-            let capture_in = self.next_capture.saturating_duration_since(Instant::now());
-            let command = if self.readback_pending || (self.acquiring() && capture_in.is_zero()) {
+            let command = if self.readback_pending || self.acquiring() {
                 match self.rx.try_recv() {
                     Ok(command) => Some(command),
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => break,
-                }
-            } else if self.acquiring() {
-                match self.rx.recv_timeout(capture_in) {
-                    Ok(command) => Some(command),
-                    // Around the loop once more, the capture is due then.
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             } else if self.dmm && self.device.is_some() {
                 match self.rx.recv_timeout(DMM_POLL) {
@@ -233,6 +244,8 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             } else {
+                // Not a word to the device without need: it throws away the
+                // first key pressed on it after every command.
                 match self.rx.recv() {
                     Ok(command) => Some(command),
                     Err(_) => break,
@@ -245,11 +258,16 @@ impl Worker {
                 None if self.readback_pending => self.readback(),
                 None if self.acquiring() => {
                     self.capture();
-                    // See what was changed on the device in the meantime.
-                    self.readback_pending = self.acquiring();
-                    self.next_capture = Instant::now() + CAPTURE_GAP;
+                    // Nothing changes on the device while it is locked, but
+                    // the queue of its keys wants emptying.
+                    self.readback_pending = self.acquiring() && Instant::now() >= self.next_poll;
                 }
-                None => self.read_dmm(),
+                None => {
+                    self.read_dmm();
+                    if Instant::now() >= self.next_poll {
+                        self.readback_pending = self.device.is_some();
+                    }
+                }
             }
         }
         self.disconnect();
@@ -272,15 +290,21 @@ impl Worker {
                 self.apply(actions);
                 self.readback_pending = self.device.is_some();
             }
-            Command::Dmm(mode) => {
-                self.dmm = mode.is_some();
+            Command::Dmm(read) => {
                 self.dmm_failing = false;
-                if let (Some(mode), Some(device)) = (mode, self.device.as_mut()) {
-                    if let Err(error) = device.set_dmm_mode(mode) {
-                        self.fail(error);
+                let Some(device) = self.device.as_mut() else {
+                    self.dmm = false;
+                    return;
+                };
+                if read != self.dmm {
+                    self.dmm = read;
+                    match device.set_remote_control(read) {
+                        Ok(()) => self.locked = read,
+                        Err(error) => self.fail(error),
                     }
                 }
             }
+            Command::Sync => self.readback_pending = self.device.is_some(),
             Command::Acquire(acquire) => {
                 debug!("acquire: {:?}", acquire);
                 let was = self.acquire.mode;
@@ -301,7 +325,8 @@ impl Worker {
         }
     }
 
-    /// Makes sure the scope is running, remembering whether it was.
+    /// Makes sure the scope is running, remembering whether it was, and locks
+    /// the device.
     fn begin_acquiring(&mut self) -> Result<(), Hantek2D42Error> {
         let Some(device) = self.device.as_mut() else {
             return Ok(());
@@ -312,25 +337,29 @@ impl Worker {
             .read_scope_settings()
             .map_or(true, |settings| settings.running);
         self.was_running = running;
-        self.next_capture = Instant::now();
-        if running {
-            Ok(())
-        } else {
-            device.start()
+        if !running {
+            device.start()?;
         }
+        device.set_remote_control(true)?;
+        self.locked = true;
+        Ok(())
     }
 
-    /// Leaves the scope the way it was before acquiring: running or stopped.
+    /// Leaves the scope the way it was before acquiring: running or stopped,
+    /// and unlocked.
     fn end_acquiring(&mut self) -> Result<(), Hantek2D42Error> {
         let Some(device) = self.device.as_mut() else {
             return Ok(());
         };
         debug!("leaving the scope running: {}", self.was_running);
-        if self.was_running {
+        let restored = if self.was_running {
             device.start()
         } else {
             device.stop()
-        }
+        };
+        self.locked = false;
+        device.set_remote_control(false)?;
+        restored
     }
 
     fn connect(&mut self) -> Result<(String, Option<RawScopeSettings>), String> {
@@ -383,10 +412,17 @@ impl Worker {
 
     fn readback(&mut self) {
         self.readback_pending = false;
+        self.next_poll = Instant::now() + IDLE_POLL;
         let Some(device) = self.device.as_mut() else {
             return;
         };
-        // The function can be changed on the device, too.
+        // The keys do nothing while locked, but their queue on the device is
+        // small.
+        if self.locked {
+            if let Err(error) = device.read_keys() {
+                debug!("can not read the keys: {}", describe(&error));
+            }
+        }
         let function = device.read_device_function();
         match device.read_scope_settings() {
             Ok(settings) => {
@@ -429,6 +465,12 @@ impl Worker {
         }
         self.acquire.mode = AcquireMode::Stop;
         if let Some(mut device) = self.device.take() {
+            // Give the device its keys and its screen back. Even if it was
+            // not locked from here: an earlier program may have left it so.
+            if let Err(error) = device.set_remote_control(false) {
+                debug!("can not unlock the device: {}", describe(&error));
+            }
+            self.locked = false;
             if let Err(error) = device.usb.release() {
                 debug!("release failed: {}", error);
             }
@@ -477,6 +519,9 @@ impl Worker {
             self.acquire.mode = AcquireMode::Stop;
             self.emit(Event::Error("no channel enabled".to_string()));
             self.emit(Event::AcquireStopped);
+            if let Err(error) = self.end_acquiring() {
+                self.fail(error);
+            }
             return;
         }
 

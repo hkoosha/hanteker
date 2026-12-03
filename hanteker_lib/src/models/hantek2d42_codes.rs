@@ -130,6 +130,12 @@ pub(crate) const AWG_VAL_TYPE_ARB2: u8 = 0x05;
 pub(crate) const AWG_VAL_TYPE_ARB3: u8 = 0x06;
 pub(crate) const AWG_VAL_TYPE_ARB4: u8 = 0x07;
 
+/// Setting command: remote control. While it is on the device does not act
+/// on its keys and does not update its screen, but queues the keys.
+pub(crate) const SCREEN_REMOTE: u8 = 0x05;
+/// Read command: the keys pressed since the last time, in remote control.
+pub(crate) const SCREEN_READ_KEYS: u8 = 0x06;
+
 pub(crate) const SCREEN_VAL_SCOPE: u8 = 0x00;
 pub(crate) const SCREEN_VAL_DMM: u8 = 0x01;
 pub(crate) const SCREEN_VAL_AWG: u8 = 0x02;

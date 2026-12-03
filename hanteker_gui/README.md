@@ -5,19 +5,22 @@ Linux, Mac and Windows. Built with [egui](https://github.com/emilk/egui).
 
     cargo run --release -p hanteker_gui
 
-On connect the controls take over the settings of the device.
+On connect the controls take over the settings of the device. What is
+changed on the device itself afterwards they take over when the window gets
+the focus or the pointer. The device does not tell, it has to be asked, and
+it ignores the first key pressed on it after every question: asking all the
+time would make its keys useless.
 
-`Multimeter` in the toolbar switches the device to its multimeter and shows
-the reading, with minimum, maximum and average.
-
-The device sends captured data slowly, under 1000 samples per second, and
-pauses its acquisition meanwhile. The `Window` setting chooses how much to
-capture around the centre of the screen: 12 divisions is the whole screen of
-the device, a narrower window updates faster.
+`Run` captures with the scope, or reads the multimeter if the device is
+switched to that: its reading is shown with minimum, maximum and average.
+While it runs the device is locked, its keys and its screen are off. It then
+has nothing to do but to answer, and sends captures about a hundred times as
+fast. `Stop` unlocks it. If the program gets killed while running, connect
+and disconnect once more to unlock the device.
 
 The markers on the edges of the screen can be dragged: channel positions on
 the left, the trigger level on the right, the trigger point on top. A double
 click centres them.
 
 Below the screen are measurements taken from the captured samples: voltages,
-and frequency, period and duty cycle if the window holds a whole period.
+and frequency, period and duty cycle if the screen holds a whole period.
