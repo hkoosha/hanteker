@@ -40,6 +40,10 @@ const SLOW_CAPTURE_SECS: f64 = 1.0;
 /// A slow capture this much late is taken to wait for its trigger.
 const OVERDUE_SECS: f64 = 1.5;
 
+/// How long the window gets to close by itself when the program is told to
+/// end with a signal.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// What the scope screen shows of a capture.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -171,6 +175,25 @@ pub struct HantekerApp {
 impl HantekerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, state: State) -> Self {
         let device = DeviceHandle::spawn(cc.egui_ctx.clone());
+
+        // Asked to end from outside, with a signal or by a closing terminal:
+        // the device is not to stay locked. Closing the window does all
+        // that is needed and ends the program before this gets any further.
+        // A window that is not shown may not get to it, though: then the
+        // device is left in order from here, and the program ended the hard
+        // way, which the rest of it may not take well.
+        let quit = device.quitter();
+        let ctx = cc.egui_ctx.clone();
+        let handler = ctrlc::set_handler(move || {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+            quit();
+            std::thread::sleep(CLOSE_TIMEOUT);
+            std::process::exit(0);
+        });
+        if let Err(error) = handler {
+            log::warn!("can not catch signals: {}", error);
+        }
 
         Self {
             device,

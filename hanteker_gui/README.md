@@ -17,8 +17,12 @@ While it runs the device is locked, its keys and its screen are off. It then
 has nothing to do but to answer, and sends captures about a hundred times as
 fast. `Stop` unlocks it, and leaves the scope running or stopped as it was
 before. `Single` takes one capture and leaves the scope stopped with it, and
-so does `Run` if the trigger mode is `Single`. If the program gets killed
-while running, connect and disconnect once more to unlock the device.
+so does `Run` if the trigger mode is `Single`.
+
+The device is unlocked when the program ends, also if it is ended with a
+signal, by Ctrl-C or by its terminal being closed. If it gets killed in a way
+it can do nothing about, the device stays locked: connecting once more
+unlocks it.
 
 There are keys for what is used most, as long as nothing is being typed in:
 
