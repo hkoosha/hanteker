@@ -63,6 +63,10 @@ pub enum Event {
     /// Settings read back after changing some: the device adjusts related
     /// ones on its own.
     Settings(RawScopeSettings),
+    /// The function the device is in, read along with the settings.
+    Function(DeviceFunction),
+    /// The device refused to switch to this function: it does not have it.
+    FunctionUnavailable(DeviceFunction),
     Capture(Capture),
     Dmm(DmmReading),
     /// Acquisition is running but the device did not deliver data in time,
@@ -382,8 +386,15 @@ impl Worker {
         let Some(device) = self.device.as_mut() else {
             return;
         };
+        // The function can be changed on the device, too.
+        let function = device.read_device_function();
         match device.read_scope_settings() {
-            Ok(settings) => self.emit(Event::Settings(settings)),
+            Ok(settings) => {
+                if let Ok(function) = function {
+                    self.emit(Event::Function(function));
+                }
+                self.emit(Event::Settings(settings));
+            }
             Err(error) => self.fail(error),
         }
     }
@@ -429,9 +440,16 @@ impl Worker {
             let Some(device) = self.device.as_mut() else {
                 return;
             };
-            if let Err(error) = action(device) {
-                self.fail(error);
-                return;
+            match action(device) {
+                Ok(()) => {}
+                // Not a failure of the device, and it goes on as before.
+                Err(Hantek2D42Error::FunctionNotAvailable { function }) => {
+                    self.emit(Event::FunctionUnavailable(function));
+                }
+                Err(error) => {
+                    self.fail(error);
+                    return;
+                }
             }
         }
     }

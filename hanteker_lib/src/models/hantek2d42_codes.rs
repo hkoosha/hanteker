@@ -12,6 +12,9 @@ pub(crate) const FUNC_DMM_SETTING: u16 = 0x0001;
 pub(crate) const FUNC_DMM_READ: u16 = 0x0101;
 pub(crate) const FUNC_AWG_SETTING: u16 = 0x0002;
 pub(crate) const FUNC_SCREEN_SETTING: u16 = 0x0003;
+/// Command 0 under this function makes the device tell which of its
+/// functions it is in, as a `SCREEN_VAL_`.
+pub(crate) const FUNC_SCREEN_READ: u16 = 0x0103;
 
 pub(crate) const SCOPE_ENABLE_CH1: u8 = 0x00;
 pub(crate) const SCOPE_COUPLING_CH1: u8 = 0x01;

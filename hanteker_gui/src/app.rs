@@ -83,6 +83,9 @@ pub struct HantekerApp {
     dmm_reading: Option<DmmReading>,
     dmm_stats: DmmStats,
 
+    /// Functions the connected device turned out not to have.
+    unavailable: Vec<DeviceFunction>,
+
     rate_since: Instant,
     rate_count: u32,
     rate: f32,
@@ -107,6 +110,7 @@ impl HantekerApp {
             dmm_mode_changed: Instant::now(),
             dmm_reading: None,
             dmm_stats: DmmStats::default(),
+            unavailable: Vec::new(),
             rate_since: Instant::now(),
             rate_count: 0,
             rate: 0.0,
@@ -137,6 +141,7 @@ impl HantekerApp {
                     self.link = Link::Connected(info);
                     // Show what the device is set to. If that is not known,
                     // make the device match what is shown instead.
+                    self.unavailable.clear();
                     // Connecting switches the device to the scope.
                     self.settings.function = DeviceFunction::Scope;
                     self.applied = raw.map(|raw| {
@@ -175,6 +180,20 @@ impl HantekerApp {
                         }
                     }
                     self.dmm_reading = Some(reading);
+                }
+                Event::Function(function) => {
+                    // As with the settings: not while a change is on its way.
+                    if self.applied.as_ref() == Some(&self.settings) {
+                        self.settings.function = function;
+                        self.applied = Some(self.settings.clone());
+                    }
+                }
+                Event::FunctionUnavailable(function) => {
+                    self.unavailable.push(function.clone());
+                    self.error = Some(format!(
+                        "This device has no {}.",
+                        function_name(&function).to_lowercase()
+                    ));
                 }
                 Event::Settings(raw) => {
                     // Follow what was changed on the device itself, with its
@@ -280,12 +299,18 @@ impl HantekerApp {
 
             ui.separator();
 
-            for (function, label) in [
-                (DeviceFunction::Scope, "Scope"),
-                (DeviceFunction::DMM, "Multimeter"),
-                (DeviceFunction::AWG, "Generator"),
+            for function in [
+                DeviceFunction::Scope,
+                DeviceFunction::DMM,
+                DeviceFunction::AWG,
             ] {
-                ui.selectable_value(&mut self.settings.function, function, label);
+                let label = function_name(&function);
+                // Known only once the device has refused it.
+                let available = !self.unavailable.contains(&function);
+                ui.add_enabled_ui(available, |ui| {
+                    ui.selectable_value(&mut self.settings.function, function, label)
+                        .on_disabled_hover_text("This device does not have it.");
+                });
             }
 
             ui.separator();
@@ -841,6 +866,14 @@ fn dmm_mode_label(mode: DmmMode) -> &'static str {
         DmmMode::Resistance => "Resistance",
         DmmMode::Continuity => "Continuity",
         DmmMode::Diode => "Diode",
+    }
+}
+
+fn function_name(function: &DeviceFunction) -> &'static str {
+    match function {
+        DeviceFunction::Scope => "Scope",
+        DeviceFunction::DMM => "Multimeter",
+        DeviceFunction::AWG => "Generator",
     }
 }
 

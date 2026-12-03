@@ -29,6 +29,10 @@ const USB_RESET_DELAY: Duration = Duration::from_millis(500);
 const RESYNC_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// First byte of replies to read commands.
+/// How long to wait for the device to tell its function after it was told
+/// to switch: it is busy for a while if it shows a warning instead.
+const FUNCTION_SWITCH_TIMEOUT: Duration = Duration::from_millis(3000);
+const FUNCTION_SWITCH_RETRY_DELAY: Duration = Duration::from_millis(100);
 const REPLY_MARKER: u8 = 0x55;
 const SETTINGS_REPLY_LEN: usize = 25;
 const DMM_REPLY_LEN: usize = 14;
@@ -52,6 +56,9 @@ pub enum Hantek2D42Error {
 
     #[error("device has no captured data to send yet")]
     CaptureNotReady,
+
+    #[error("the device does not have this function: {function}")]
+    FunctionNotAvailable { function: DeviceFunction },
 
     #[error("unexpected reply from device while {failed_action}")]
     UnexpectedReply { failed_action: &'static str },
@@ -300,6 +307,11 @@ impl Hantek2D42 {
             })
     }
 
+    /// Switches the device to one of its functions.
+    ///
+    /// Fails with [`Hantek2D42Error::FunctionNotAvailable`] if the device
+    /// does not go there: the 2C42 and 2C72 have no generator. They show a
+    /// warning instead, and do not answer for about a second meanwhile.
     pub fn set_device_function(&mut self, function: DeviceFunction) -> Result<(), Hantek2D42Error> {
         let cmd: RawCommand = Self::cmd(FUNC_SCREEN_SETTING)
             .set_cmd(0)
@@ -315,8 +327,72 @@ impl Hantek2D42 {
             .map_err(|error| Hantek2D42Error::HantekUsbError {
                 error,
                 failed_action: "setting device function",
-            })
-            .map(|_| self.config.device_function = Some(function))
+            })?;
+
+        let deadline = Instant::now() + FUNCTION_SWITCH_TIMEOUT;
+        let mut retried = false;
+        let actual = loop {
+            match self.read_device_function() {
+                Ok(actual) => break Some(actual),
+                Err(error) if Instant::now() < deadline => {
+                    debug!("device function not read yet: {}", error);
+                    retried = true;
+                    std::thread::sleep(FUNCTION_SWITCH_RETRY_DELAY);
+                }
+                // Not known. Old firmware may not have the command.
+                Err(_) => break None,
+            }
+        };
+        if retried {
+            // A request that seemed to fail may be answered after all.
+            let _ = self.drain();
+        }
+
+        match actual {
+            Some(actual) if actual != function => {
+                self.config.device_function = Some(actual);
+                Err(Hantek2D42Error::FunctionNotAvailable { function })
+            }
+            _ => {
+                self.config.device_function = Some(function);
+                Ok(())
+            }
+        }
+    }
+
+    /// Asks the device which of its functions it is in.
+    pub fn read_device_function(&mut self) -> Result<DeviceFunction, Hantek2D42Error> {
+        const FAILED_ACTION: &str = "reading device function";
+
+        let cmd: RawCommand = Self::cmd(FUNC_SCREEN_READ).set_cmd(0).set_val0(0).into();
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
+            Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            }
+        })?;
+        // Marker, length, function group, command, value.
+        if len != 5 || reply[2] != 3 || reply[3] != 0 {
+            return Err(Hantek2D42Error::UnexpectedReply {
+                failed_action: FAILED_ACTION,
+            });
+        }
+        match reply[4] {
+            SCREEN_VAL_SCOPE => Ok(DeviceFunction::Scope),
+            SCREEN_VAL_DMM => Ok(DeviceFunction::DMM),
+            SCREEN_VAL_AWG => Ok(DeviceFunction::AWG),
+            _ => Err(Hantek2D42Error::UnexpectedReply {
+                failed_action: FAILED_ACTION,
+            }),
+        }
     }
 
     /// ================================================================ CHANNEL
