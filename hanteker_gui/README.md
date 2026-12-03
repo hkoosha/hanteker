@@ -5,7 +5,7 @@ Linux, Mac and Windows. Built with [egui](https://github.com/emilk/egui).
 
     cargo run --release -p hanteker_gui
 
-![The scope: a square wave with measurements and cursors](screenshots/time.png)
+![The scope: a PDM stream with the traces of past captures retained, measurements and cursors](screenshots/time.png)
 
 On connect the controls take over the settings of the device. What is
 changed on the device itself afterwards they take over when the window gets
@@ -117,6 +117,43 @@ or above half of the sample rate makes them. Pointing at either tells the
 numbers.
 A faster time base helps, or a low-pass filter before the probe.
 
+Where it goes can be worked out. Sampled at a rate Fs, a frequency shows as
+its distance to the nearest multiple of Fs: just above Fs/2 it comes back
+down from the right edge of the spectrum, mirrored, and from Fs on it comes
+up from the left again.
+
+The PDM stream of the pictures is of 4 Mbit/s. It is no square wave: its
+bits are of any pattern, and the fastest they can change, 1010, is 2 MHz.
+That is where the noise of such a stream is shaped to, away from the signal
+it carries, far below. Bits with edges repeat all of that around every
+multiple of the 4 MHz of the clock, weaker each time.
+
+At 2 µs per division, the picture of the spectrum further down, the device
+samples at 50 MSa/s and half of that is above the 20 MHz of the bandwidth
+limit, which is on: nothing can be aliased, and all is where it belongs. The noise
+has its peak at 2 MHz and comes again around 6 MHz and beyond, and there
+are lines of the clock at 4, 8, 12, 16, 20 and 24 MHz.
+
+At 5 µs it samples at 20 MSa/s, and the spectrum ends at 10 MHz. The line
+at 12 MHz is 8 MHz from 20 MHz, those at 16 and 24 MHz are 4 MHz from it:
+they land on the lines at 8 and 4 MHz, which are there anyway, and the one
+at 20 MHz lands on 0. The noise does the same: what is around 18 and
+22 MHz lands around 2 MHz, what is around 14 MHz around 6 MHz. What is between 10 and 20 MHz lies mirrored over
+what is below 10 MHz. Nothing of it stands out, and that is why no
+warning is given.
+
+![The spectrum at 5 µs per division: aliased, but without a warning](screenshots/spectrum-5us.png)
+
+At 10 µs it samples at 10 MSa/s, and the spectrum ends at 5 MHz. The lines
+at 8 and 12 MHz are both 2 MHz from 10 MHz and show at 2 MHz, in the
+middle of the peak of the noise, where the stream has no line. Those at 16
+and 24 MHz show on the one at 4 MHz. All of the
+noise from 5 to 20 MHz is laid over the 5 MHz that are shown, mirrored,
+straight and mirrored again: what is shown is the sum of four bands, and
+which of it is of the first can not be told.
+
+![The spectrum at 10 µs per division: Aliasing likely](screenshots/spectrum-10us.png)
+
 Below the screen are measurements taken from the captured samples: voltages,
 and frequency, period and duty cycle if the screen holds a whole period.
 They change three times a second, to be read: each is the mean of the
@@ -143,7 +180,7 @@ capture and not in the next, as those a square wave gets when its edges
 fall between two samples. The mean starts anew when it is of something
 else. The markers and the cursors are those of `Time` alone.
 
-![The spectrum of the square wave, its peak marked](screenshots/spectrum.png)
+![The spectrum of the PDM stream at 2 µs per division, the mean of 16 captures, its peak marked](screenshots/spectrum.png)
 
 `Math` adds a trace computed from both channels, in volts: their sum, their
 difference or their product. It is drawn around the centre of the screen, at
