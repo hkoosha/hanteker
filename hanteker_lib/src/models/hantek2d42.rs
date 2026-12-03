@@ -360,6 +360,68 @@ impl Hantek2D42 {
         }
     }
 
+    /// Turns remote control on or off.
+    ///
+    /// In remote control the device leaves its keys and its screen alone:
+    /// nothing can be changed on it behind the back of the program, and it
+    /// answers much faster, a capture comes about a hundred times as fast.
+    /// It stays that way until this is turned off or the device is switched
+    /// off, so turn it off when done. The keys pressed meanwhile are queued
+    /// in a small buffer; take them out with [`Self::read_keys`] from time
+    /// to time.
+    pub fn set_remote_control(&mut self, on: bool) -> Result<(), Hantek2D42Error> {
+        let cmd: RawCommand = Self::cmd(FUNC_SCREEN_SETTING)
+            .set_cmd(SCREEN_REMOTE)
+            .set_val0(on as u8)
+            .into();
+
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: "setting remote control",
+            })?;
+        Ok(())
+    }
+
+    /// The codes of the keys pressed on the device since the last call. Keys
+    /// are only queued in remote control, see [`Self::set_remote_control`].
+    pub fn read_keys(&mut self) -> Result<Vec<u8>, Hantek2D42Error> {
+        const FAILED_ACTION: &str = "reading keys";
+
+        let cmd: RawCommand = Self::cmd(FUNC_SCREEN_READ)
+            .set_cmd(SCREEN_READ_KEYS)
+            .set_val0(0)
+            .into();
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
+            Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            }
+        })?;
+        // A whole packet, of which the device only sets the fourth byte, the
+        // keys after it and a zero after these. The rest is left over from
+        // earlier replies.
+        if len != CAPTURE_PACKET || reply[3] != 2 {
+            return Err(Hantek2D42Error::UnexpectedReply {
+                failed_action: FAILED_ACTION,
+            });
+        }
+        Ok(reply[4..len]
+            .iter()
+            .copied()
+            .take_while(|&key| key != 0)
+            .collect())
+    }
+
     /// Asks the device which of its functions it is in.
     pub fn read_device_function(&mut self) -> Result<DeviceFunction, Hantek2D42Error> {
         const FAILED_ACTION: &str = "reading device function";
