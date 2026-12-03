@@ -15,8 +15,10 @@ time would make its keys useless.
 switched to that: its reading is shown with minimum, maximum and average.
 While it runs the device is locked, its keys and its screen are off. It then
 has nothing to do but to answer, and sends captures about a hundred times as
-fast. `Stop` unlocks it. If the program gets killed while running, connect
-and disconnect once more to unlock the device.
+fast. `Stop` unlocks it, and leaves the scope running or stopped as it was
+before. `Single` takes one capture and leaves the scope stopped with it. If
+the program gets killed while running, connect and disconnect once more to
+unlock the device.
 
 At the slow time bases a capture takes long: the device fills all of its
 memory first, two and a half screens of it, and gives nothing before it is
