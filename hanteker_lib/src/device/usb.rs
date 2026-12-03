@@ -119,16 +119,15 @@ impl HantekUsbDevice {
             .iter()
             .map(|dev| (dev.device_descriptor(), dev))
             .map(|(device_descriptor, device)| (device, device_descriptor))
-            .filter_map(|it| {
-                if it.1.is_err() {
+            .filter_map(|it| match it.1 {
+                Ok(descriptor) => Some((it.0, descriptor)),
+                Err(_) => {
                     debug!(
                         "could not open device descriptor, bus={} address={}",
                         it.0.bus_number(),
                         it.0.address()
                     );
                     None
-                } else {
-                    Some((it.0, it.1.unwrap()))
                 }
             })
             .filter(|it| {

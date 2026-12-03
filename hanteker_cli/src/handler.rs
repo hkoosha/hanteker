@@ -13,7 +13,7 @@ use crate::cli::{AwgCli, CaptureCli, ChannelCli, Cli, DeviceCli, ScopeCli, Shell
 pub(crate) fn handle_shell(_parent: &Cli, s: &ShellCli) {
     let name = match &s.name_override {
         Some(name) => name.clone(),
-        None => env::args().into_iter().next().unwrap(),
+        None => env::args().next().unwrap(),
     };
     generate(s.shell, &mut cli_command(), name, &mut io::stdout());
 }
@@ -197,20 +197,20 @@ pub(crate) fn handle_awg(
         bail!("must not specify awg start and stop at the same time.");
     }
 
-    if cli.r#type.is_some() {
-        hantek.set_awg_type(cli.r#type.as_ref().unwrap().clone())?;
+    if let Some(awg_type) = &cli.r#type {
+        hantek.set_awg_type(awg_type.clone())?;
     }
 
-    if cli.frequency.is_some() {
-        hantek.set_awg_frequency(cli.frequency.unwrap())?;
+    if let Some(frequency) = cli.frequency {
+        hantek.set_awg_frequency(frequency)?;
     }
 
-    if cli.amplitude.is_some() {
-        hantek.set_awg_amplitude(cli.amplitude.unwrap())?;
+    if let Some(amplitude) = cli.amplitude {
+        hantek.set_awg_amplitude(amplitude)?;
     }
 
-    if cli.offset.is_some() {
-        hantek.set_awg_offset(cli.offset.unwrap())?;
+    if let Some(offset) = cli.offset {
+        hantek.set_awg_offset(offset)?;
         if !parent.no_quirks {
             // Had me scratching my head for a while wondering why...
             warn!(
@@ -220,20 +220,19 @@ pub(crate) fn handle_awg(
         }
     }
 
-    if cli.duty_square.is_some() {
-        hantek.set_awg_duty_square(cli.duty_square.unwrap())?;
+    if let Some(duty_square) = cli.duty_square {
+        hantek.set_awg_duty_square(duty_square)?;
     }
 
-    if cli.duty_ramp.is_some() {
-        hantek.set_awg_duty_ramp(cli.duty_ramp.unwrap())?;
+    if let Some(duty_ramp) = cli.duty_ramp {
+        hantek.set_awg_duty_ramp(duty_ramp)?;
     }
 
-    if cli.duty_trap_rise.is_some() {
-        hantek.set_awg_duty_trap(
-            cli.duty_trap_high.unwrap(),
-            cli.duty_trap_low.unwrap(),
-            cli.duty_trap_rise.unwrap(),
-        )?;
+    // All three of them are there, or none: that is checked above.
+    if let (Some(high), Some(low), Some(rise)) =
+        (cli.duty_trap_high, cli.duty_trap_low, cli.duty_trap_rise)
+    {
+        hantek.set_awg_duty_trap(high, low, rise)?;
     }
 
     if cli.start {
