@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hanteker
+GenericName=Oscilloscope
+Comment=Scope, multimeter and generator of the Hantek 2xx2 handheld oscilloscopes
+Exec=hanteker_gui
+Icon=hanteker
+Terminal=false
+Categories=Science;Electronics;
+StartupWMClass=hanteker

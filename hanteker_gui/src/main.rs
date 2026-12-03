@@ -13,9 +13,15 @@ fn main() -> eframe::Result {
     pretty_env_logger::init();
 
     let state = state::State::load();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))
+        .expect("the icon is a PNG");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Hanteker")
+            // A window on Wayland has no icon of its own: it gets that of
+            // the desktop entry named as its application, hanteker.desktop.
+            .with_app_id("hanteker")
+            .with_icon(icon)
             .with_inner_size(state.window.unwrap_or([1180.0, 720.0]))
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
