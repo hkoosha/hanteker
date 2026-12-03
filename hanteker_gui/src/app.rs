@@ -21,6 +21,7 @@ use crate::settings::{
     scale_volts, time_scale_secs, AwgSettings, Settings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV,
     V_DIVS,
 };
+use crate::state::State;
 
 const OK_COLOR: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x6a);
 const WARN_COLOR: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x30);
@@ -126,6 +127,13 @@ pub struct HantekerApp {
     /// Where the last file was saved: the next is offered to go there, too.
     export_dir: Option<PathBuf>,
 
+    /// What is remembered for the next run, as it was last written, and
+    /// when to write it again.
+    saved: State,
+    save_at: Option<Instant>,
+    /// The same as it is now.
+    current: State,
+
     /// Cursors on the scope screen, in divisions from its centre. They are
     /// of this program alone, the device knows nothing of them.
     cursors_time_on: bool,
@@ -161,11 +169,14 @@ pub struct HantekerApp {
 }
 
 impl HantekerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, state: State) -> Self {
         let device = DeviceHandle::spawn(cc.egui_ctx.clone());
 
         Self {
             device,
+            saved: state.clone(),
+            save_at: None,
+            current: state.clone(),
             link: Link::Disconnected,
             settings: Settings::default(),
             applied: None,
@@ -179,10 +190,10 @@ impl HantekerApp {
             capture_since: Instant::now(),
             capture_scale: TimeScale::ms1,
             traces: Vec::new(),
-            cursors_time_on: false,
-            cursors_time: [-2.0, 2.0],
-            cursors_level_on: false,
-            cursors_level: [-1.0, 1.0],
+            cursors_time_on: state.cursors_time_on,
+            cursors_time: state.cursors_time,
+            cursors_level_on: state.cursors_level_on,
+            cursors_level: state.cursors_level,
             smooth: true,
             view: View::Time,
             math: MathOp::Off,
@@ -193,7 +204,7 @@ impl HantekerApp {
             shots: channel(),
             saves: channel(),
             saving: false,
-            export_dir: None,
+            export_dir: state.export_dir,
             dmm_mode: DmmMode::DcV,
             dmm_mode_pending: false,
             sent_dmm_read: None,
@@ -598,6 +609,51 @@ impl HantekerApp {
             let _ = shots.send(shot);
             repaint.request_repaint();
         });
+    }
+
+    /// What is to be remembered for the next run, as it is now.
+    fn state(&self, ctx: &egui::Context) -> State {
+        // The size the window has when it is not made as large as the
+        // screen: that is not a size to start with.
+        let window = ctx.input(|input| {
+            let viewport = input.viewport();
+            let plain = viewport.maximized != Some(true)
+                && viewport.fullscreen != Some(true)
+                && viewport.minimized != Some(true);
+            viewport
+                .inner_rect
+                .filter(|_| plain)
+                .map(|rect| [rect.width(), rect.height()])
+        });
+        State {
+            window: window.or(self.saved.window),
+            cursors_time_on: self.cursors_time_on,
+            cursors_time: self.cursors_time,
+            cursors_level_on: self.cursors_level_on,
+            cursors_level: self.cursors_level,
+            export_dir: self.export_dir.clone(),
+        }
+    }
+
+    /// Writes what is to be remembered once it has changed and then stayed
+    /// for a moment: not for every step of a window being resized.
+    fn remember(&mut self, ctx: &egui::Context) {
+        const SETTLE: Duration = Duration::from_secs(1);
+        self.current = self.state(ctx);
+        if self.current == self.saved {
+            self.save_at = None;
+            return;
+        }
+        match self.save_at {
+            Some(at) if Instant::now() >= at => {
+                self.current.save();
+                self.saved = self.current.clone();
+                self.save_at = None;
+            }
+            Some(_) => {}
+            None => self.save_at = Some(Instant::now() + SETTLE),
+        }
+        ctx.request_repaint_after(SETTLE);
     }
 
     /// The keys that do what the buttons do. Not while something is being
@@ -1626,12 +1682,22 @@ impl HantekerApp {
     }
 }
 
+impl Drop for HantekerApp {
+    /// What changed in the last moment is to be remembered, too.
+    fn drop(&mut self) {
+        if self.current != self.saved {
+            self.current.save();
+        }
+    }
+}
+
 impl eframe::App for HantekerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
         self.handle_export(ui.ctx());
         self.sync_on_attention(ui.ctx());
         self.shortcuts(ui.ctx());
+        self.remember(ui.ctx());
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);

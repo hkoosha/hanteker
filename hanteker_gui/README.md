@@ -32,6 +32,10 @@ There are keys for what is used most, as long as nothing is being typed in:
 | `Ctrl+S` | Save as CSV |
 | `Ctrl+P` | Save as PNG |
 
+The size of the window, the cursors and the folder of the last file saved
+are remembered for the next start, in `hanteker/gui.conf` where the settings
+of programs are kept: `~/.config` on Linux.
+
 At the slow time bases a capture takes long: the device fills all of its
 memory first, two and a half screens of it, and gives nothing before it is
 done. That is 15 seconds at 500 ms per division and half a minute at one
