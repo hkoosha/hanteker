@@ -16,7 +16,6 @@ anyhow = "1.0"
 clap = { version = "3.1", features = ["derive", "suggestions", "wrap_help"] }
 clap_complete = "3.1"
 
-libusb = "0.3"
+rusb = "0.9"
 
-hanteker_lib = { version = "0.4.0", features = ["cli"] }
-# hanteker_lib = { path = "../hanteker_lib", version = "0.4.0", features = ["cli"] }
+hanteker_lib = { path = "../hanteker_lib", version = "0.4.0", features = ["cli"] }
