@@ -310,7 +310,7 @@ impl HantekerApp {
                     // moving a channel moves its trigger level along. Not
                     // while a change made here is still on its way, though.
                     if self.applied.as_ref() == Some(&self.settings) {
-                        self.settings.apply_raw(&raw);
+                        self.settings.follow_raw(&raw);
                         self.applied = Some(self.settings.clone());
                     }
                 }
