@@ -74,6 +74,11 @@ pub(crate) const SCOPE_START_RECV: u8 = 0x16;
 /// single large read does. In remote control the memory stays as it is, so
 /// the pieces of many such reads can be put together, but nothing in them
 /// tells where a piece belongs.
+///
+/// That is the firmware's doing: its loop fills and sends the packets one
+/// right after the other. `firmware/README.md` has the details, the depth of
+/// the memory, 3072 or 6144 samples a channel, and a patch of the firmware
+/// with which the read arrives.
 #[allow(dead_code)]
 pub(crate) const SCOPE_READ_MEMORY: u8 = 0x17;
 
