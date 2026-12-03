@@ -33,6 +33,62 @@ pub struct Trace {
     /// screen. Not on it if the edge is between two samples: a little to the
     /// left then.
     pub start_div: f32,
+    /// The curve through the samples, `curve_step` points from one sample
+    /// to the next, the first one on the first sample. Empty if the samples
+    /// are close enough to do without.
+    pub curve: Vec<f32>,
+    pub curve_step: usize,
+}
+
+/// Samples this many per division or more need no curve between them.
+const DENSE_PER_DIV: f32 = 100.0;
+
+/// How many samples on each side of a point of the curve take part in it.
+const KERNEL_REACH: isize = 8;
+
+/// sin(pi x) / (pi x)
+fn sinc(x: f32) -> f32 {
+    if x.abs() < 1e-6 {
+        1.0
+    } else {
+        let x = x * std::f32::consts::PI;
+        x.sin() / x
+    }
+}
+
+/// The signal between the samples `first` to `first + count - 1`, with
+/// `step` points from one sample to the next.
+///
+/// A signal that has nothing at half the sample rate and above is the sum of
+/// a sin(x)/x around each of its samples. That reaches endlessly far, so it
+/// is cut off, softly, after `KERNEL_REACH` samples: the Lanczos kernel. The
+/// samples before `first` and after the last take part, as far as there are
+/// any.
+fn interpolate(samples: &[f32], first: usize, count: usize, step: usize) -> Vec<f32> {
+    if count == 0 || step == 0 || first + count > samples.len() {
+        return Vec::new();
+    }
+    let last = samples.len() as isize - 1;
+    (0..(count - 1) * step + 1)
+        .map(|point| {
+            let base = first + point / step;
+            if point % step == 0 {
+                return samples[base];
+            }
+            let fraction = (point % step) as f32 / step as f32;
+            let mut sum = 0.0;
+            let mut weights = 0.0;
+            for tap in (1 - KERNEL_REACH)..=KERNEL_REACH {
+                let distance = fraction - tap as f32;
+                let weight = sinc(distance) * sinc(distance / KERNEL_REACH as f32);
+                let idx = (base as isize + tap).clamp(0, last) as usize;
+                sum += samples[idx] * weight;
+                weights += weight;
+            }
+            // The cut off kernel does not quite add up to one.
+            sum / weights
+        })
+        .collect()
 }
 
 impl Trace {
@@ -58,7 +114,8 @@ impl Trace {
 /// (ch1, ch2, ch1, ch2, ...).
 ///
 /// The middle of the data is the centre of the screen. At `per_div` samples
-/// per division the data may reach beyond the screen: what does is left out.
+/// per division the data may reach beyond the screen: what does is left out,
+/// but for its part in the curve through the samples that are on it.
 pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
     let step = capture.channels.len().max(1);
     capture
@@ -79,9 +136,17 @@ pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
             let right = centre + H_DIVS / 2.0 * per_div;
             let first = left.floor() as usize;
             let end = (right.ceil() as usize + 1).min(divs.len());
+            let first = first.min(end);
+            let curve_step = if per_div < DENSE_PER_DIV {
+                (DENSE_PER_DIV / per_div).ceil() as usize
+            } else {
+                0
+            };
             Trace {
                 channel,
-                divs: divs[first.min(end)..end].to_vec(),
+                curve: interpolate(&divs, first, end - first, curve_step),
+                curve_step,
+                divs: divs[first..end].to_vec(),
                 per_div,
                 start_div: (first as f32 - left) / per_div,
             }
@@ -111,6 +176,9 @@ pub struct ScreenInfo<'a> {
     pub cursors_time: Option<[f32; 2]>,
     /// Voltage cursors, in divisions from the centre, if shown.
     pub cursors_level: Option<[f32; 2]>,
+    /// Draw the curve through the samples where a trace has one, not
+    /// straight lines from sample to sample.
+    pub smooth: bool,
     /// Text in the top left corner.
     pub caption: &'a str,
     /// Text in the top right corner.
@@ -130,6 +198,9 @@ pub struct ScreenAction {
     /// Which of the voltage cursors and its new position.
     pub cursor_level: Option<(usize, f32)>,
 }
+
+/// Samples at least this far apart, in points, are marked with a dot.
+const DOT_SPACING: f32 = 6.0;
 
 /// Half the width of the strip along a cursor that takes the mouse.
 const CURSOR_REACH: f32 = 5.0;
@@ -350,17 +421,31 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAct
         if trace.divs.len() < 2 {
             continue;
         }
-        let x_of = |i: usize| rect.left() + (trace.start_div + i as f32 / trace.per_div) * div_w;
-        let points: Vec<Pos2> = trace
-            .divs
-            .iter()
-            .enumerate()
-            .map(|(i, &div)| pos2(x_of(i), y_of(div)))
-            .collect();
-        trace_painter.add(Shape::line(
-            points,
-            Stroke::new(1.5, color_of(trace.channel)),
-        ));
+        let color = color_of(trace.channel);
+        let line = |values: &[f32], per_div: f32| -> Vec<Pos2> {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, &div)| {
+                    pos2(
+                        rect.left() + (trace.start_div + i as f32 / per_div) * div_w,
+                        y_of(div),
+                    )
+                })
+                .collect()
+        };
+        let samples = line(&trace.divs, trace.per_div);
+        if div_w / trace.per_div >= DOT_SPACING {
+            for &sample in &samples {
+                trace_painter.circle_filled(sample, 2.5, color);
+            }
+        }
+        let points = if info.smooth && !trace.curve.is_empty() {
+            line(&trace.curve, trace.per_div * trace.curve_step as f32)
+        } else {
+            samples
+        };
+        trace_painter.add(Shape::line(points, Stroke::new(1.5, color)));
     }
 
     // Cursors: over the traces, and they can be taken anywhere along them.
@@ -632,5 +717,42 @@ mod tests {
         assert!((trace.start_div + 0.4).abs() < 1e-6);
         let last = trace.start_div + 16.0 / trace.per_div;
         assert!((last - 12.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn decode_curve() {
+        // Close enough samples get none.
+        assert!(decode(&capture(vec![1]), 100.0)[0].curve.is_empty());
+
+        // 5 ns per division: 80 points from one sample to the next make the
+        // 100 per division, and every 80th is a sample.
+        let trace = &decode(&capture(vec![1]), 1.25)[0];
+        assert_eq!(trace.curve_step, 80);
+        assert_eq!(trace.curve.len(), 16 * 80 + 1);
+        for (idx, &sample) in trace.divs.iter().enumerate() {
+            assert_eq!(trace.curve[idx * 80], sample);
+        }
+    }
+
+    #[test]
+    fn interpolate_sine() {
+        // 50 MHz sampled every 4 ns: five samples a period.
+        let sine = |at: f32| (at * std::f32::consts::TAU / 5.0).sin();
+        let samples: Vec<f32> = (0..200).map(|i| sine(i as f32)).collect();
+        let curve = interpolate(&samples, 90, 20, 10);
+        assert_eq!(curve.len(), 191);
+        for (idx, &value) in curve.iter().enumerate() {
+            let expected = sine(90.0 + idx as f32 / 10.0);
+            assert!((value - expected).abs() < 0.01, "{idx}: {value} {expected}");
+        }
+    }
+
+    #[test]
+    fn interpolate_flat() {
+        // Up to the ends of the data, where samples are missing.
+        let curve = interpolate(&[1.5; 12], 0, 12, 4);
+        assert_eq!(curve.len(), 45);
+        assert!(curve.iter().all(|value| (value - 1.5).abs() < 1e-5));
+        assert!(interpolate(&[1.5; 12], 6, 7, 4).is_empty());
     }
 }
