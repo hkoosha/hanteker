@@ -68,6 +68,10 @@ pub struct HantekerApp {
     /// tell.
     awg_output: Option<bool>,
 
+    /// The device is finding its settings by itself and answers nothing
+    /// meanwhile.
+    auto_setting: bool,
+
     mode: AcquireMode,
     sent_acquire: Option<Acquire>,
     waiting: bool,
@@ -113,6 +117,7 @@ impl HantekerApp {
             awg: AwgSettings::default(),
             awg_applied: None,
             awg_output: None,
+            auto_setting: false,
             mode: AcquireMode::Stop,
             sent_acquire: None,
             waiting: false,
@@ -174,6 +179,7 @@ impl HantekerApp {
                 }
                 Event::Disconnected => {
                     self.link = Link::Disconnected;
+                    self.auto_setting = false;
                     self.mode = AcquireMode::Stop;
                     self.sent_acquire = None;
                     self.sent_dmm_read = None;
@@ -250,6 +256,7 @@ impl HantekerApp {
                     self.rate_count += 1;
                 }
                 Event::Waiting => self.waiting = true,
+                Event::AutoSetDone => self.auto_setting = false,
                 Event::AcquireStopped => {
                     self.mode = AcquireMode::Stop;
                     self.waiting = false;
@@ -397,7 +404,7 @@ impl HantekerApp {
                     DeviceFunction::DMM => true,
                     DeviceFunction::AWG => false,
                 };
-            ui.add_enabled_ui(can_acquire, |ui| {
+            ui.add_enabled_ui(can_acquire && !self.auto_setting, |ui| {
                 let running = self.mode == AcquireMode::Run;
                 let label = if running { "Stop" } else { "Run" };
                 if ui
@@ -422,7 +429,22 @@ impl HantekerApp {
                     self.sent_acquire = None;
                     self.mode = AcquireMode::Single;
                 }
+                if ui
+                    .add_enabled(scope, egui::Button::new("Auto"))
+                    .on_hover_text(
+                        "Lets the device find settings that show the signal, as its Auto key \
+                         does. It takes about a quarter of a minute.",
+                    )
+                    .clicked()
+                {
+                    self.auto_setting = true;
+                    self.device.send(Command::AutoSet);
+                }
             });
+            if self.auto_setting {
+                ui.spinner();
+                ui.label("The device is finding its settings…");
+            }
 
             if self.mode == AcquireMode::Run {
                 ui.separator();
@@ -1097,9 +1119,12 @@ impl eframe::App for HantekerApp {
             egui::Panel::right("controls")
                 .resizable(false)
                 .exact_size(300.0)
-                .show(ui, |ui| match self.settings.function {
-                    DeviceFunction::AWG => self.awg_controls(ui),
-                    _ => self.controls(ui),
+                .show(ui, |ui| {
+                    // Nothing gets through to the device while it is busy.
+                    ui.add_enabled_ui(!self.auto_setting, |ui| match self.settings.function {
+                        DeviceFunction::AWG => self.awg_controls(ui),
+                        _ => self.controls(ui),
+                    });
                 });
         }
         egui::CentralPanel::default().show(ui, |ui| {

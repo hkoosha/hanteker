@@ -33,6 +33,8 @@ const RESYNC_TIMEOUT: Duration = Duration::from_millis(150);
 /// to switch: it is busy for a while if it shows a warning instead.
 const FUNCTION_SWITCH_TIMEOUT: Duration = Duration::from_millis(3000);
 const FUNCTION_SWITCH_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// The longest the device is given to find its settings by itself.
+const AUTO_SET_TIMEOUT: Duration = Duration::from_millis(30000);
 const REPLY_MARKER: u8 = 0x55;
 const SETTINGS_REPLY_LEN: usize = 25;
 const AWG_REPLY_LEN: usize = 10;
@@ -387,6 +389,46 @@ impl Hantek2D42 {
                 Ok(())
             }
         }
+    }
+
+    /// Makes the device find settings that show the signal, as its Auto key
+    /// does: channels, their scales and positions, time base and trigger.
+    ///
+    /// The device does not answer while it looks, a few seconds. This returns
+    /// when it does again; read the settings back then to learn what it
+    /// chose.
+    pub fn auto_set(&mut self) -> Result<(), Hantek2D42Error> {
+        const FAILED_ACTION: &str = "auto setting";
+
+        let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
+            .set_cmd(SCOPE_AUTO_SETTING)
+            .set_val0(0)
+            .into();
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            })?;
+
+        let deadline = Instant::now() + AUTO_SET_TIMEOUT;
+        let mut retried = false;
+        let result = loop {
+            match self.read_scope_settings() {
+                Ok(_) => break Ok(()),
+                Err(error) if Instant::now() < deadline => {
+                    debug!("device still auto setting: {}", error);
+                    retried = true;
+                    std::thread::sleep(FUNCTION_SWITCH_RETRY_DELAY);
+                }
+                Err(error) => break Err(error),
+            }
+        };
+        if retried {
+            // A request that seemed to fail may be answered after all.
+            let _ = self.drain();
+        }
+        result
     }
 
     /// Turns remote control on or off.

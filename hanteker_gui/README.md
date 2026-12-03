@@ -18,6 +18,10 @@ has nothing to do but to answer, and sends captures about a hundred times as
 fast. `Stop` unlocks it. If the program gets killed while running, connect
 and disconnect once more to unlock the device.
 
+`Auto` lets the device find settings that show the signal, as its own Auto
+key does. It takes the device about a quarter of a minute, in which it
+answers nothing.
+
 The markers on the edges of the screen can be dragged: channel positions on
 the left, the trigger level on the right, the trigger point on top. A double
 click centres them.

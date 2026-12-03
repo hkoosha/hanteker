@@ -49,6 +49,8 @@ pub enum Command {
     Dmm(bool),
     /// Read the function and the settings back from the device.
     Sync,
+    /// Have the device find its settings by itself, as its Auto key does.
+    AutoSet,
 }
 
 pub struct Capture {
@@ -79,6 +81,8 @@ pub enum Event {
     Waiting,
     /// Acquisition has ended: after a single capture, or because of an error.
     AcquireStopped,
+    /// The device is done finding its settings, or has failed to.
+    AutoSetDone,
     Error(String),
 }
 
@@ -310,6 +314,16 @@ impl Worker {
                 }
             }
             Command::Sync => self.readback_pending = self.device.is_some(),
+            Command::AutoSet => {
+                // The device does not answer for a quarter of a minute.
+                if let Some(device) = self.device.as_mut() {
+                    if let Err(error) = device.auto_set() {
+                        self.fail(error);
+                    }
+                }
+                self.emit(Event::AutoSetDone);
+                self.readback_pending = self.device.is_some();
+            }
             Command::Acquire(acquire) => {
                 debug!("acquire: {:?}", acquire);
                 let was = self.acquire.mode;
