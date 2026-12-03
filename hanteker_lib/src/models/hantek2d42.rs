@@ -58,7 +58,7 @@ pub enum Hantek2D42Error {
     #[error("missing or bad time offset adjustment")]
     TimeOffsetAdjustmentError,
 
-    #[error("missing or bad trigger level adjustment")]
+    #[error("trigger level out of range: it has to be on the screen of the device")]
     TriggerLevelAdjustmentError,
 
     #[error("device has no captured data to send yet")]
@@ -93,8 +93,10 @@ pub struct RawScopeSettings {
     pub channels: [RawChannelSettings; NUM_CHANNELS],
     pub running: bool,
     pub time_scale: u8,
-    /// Only the low byte of the time offset is reported by the device.
-    pub time_offset: u8,
+    /// Where the trigger point is, from the left edge of the screen, 25
+    /// units per division: 150 is its middle. Less than zero and more than
+    /// 300 are beyond its edges.
+    pub time_offset: i16,
     /// 0 for channel 1.
     pub trigger_source: u8,
     pub trigger_slope: u8,
@@ -124,6 +126,68 @@ pub struct AwgReadback {
     pub trap_rise: f32,
     pub trap_high: f32,
     pub trap_low: f32,
+}
+
+/// Sample values, and positions on the screen, per vertical division.
+const UNITS_PER_DIV: f32 = 25.0;
+/// The highest position on the screen: its top. The middle is 100.
+const POSITION_MAX: f32 = 200.0;
+
+/// Volts per division on the screen of the device for a channel, or `None`
+/// if its settings are none that are known.
+fn volts_per_div(channel: &RawChannelSettings) -> Option<f32> {
+    let scale = Scale::my_iter().nth(channel.scale as usize)?.raw_value();
+    let probe = match channel.probe {
+        SCOPE_VAL_PROBE_X1 => 1.0,
+        SCOPE_VAL_PROBE_X10 => 10.0,
+        SCOPE_VAL_PROBE_X100 => 100.0,
+        SCOPE_VAL_PROBE_X1000 => 1000.0,
+        _ => return None,
+    };
+    Some(scale * probe)
+}
+
+/// The position on the screen of a trigger level of `volts` on `channel`,
+/// `None` if it is not on the screen, and the volts that the top and the
+/// bottom of the screen are.
+fn trigger_level_position(
+    channel: &RawChannelSettings,
+    volts: f32,
+) -> Option<(Option<u8>, Adjustment)> {
+    let volts_per_unit = volts_per_div(channel)? / UNITS_PER_DIV;
+    let zero = channel.offset as f32;
+    let adjustment = Adjustment::new(
+        (POSITION_MAX - zero) * volts_per_unit,
+        -zero * volts_per_unit,
+    );
+    let position = (zero + volts / volts_per_unit).round();
+    let position = (0.0..=POSITION_MAX)
+        .contains(&position)
+        .then_some(position as u8);
+    Some((position, adjustment))
+}
+
+/// The settings in the reply to `SCOPE_READ_SETTINGS`, of which the length
+/// and the head have been checked.
+fn parse_scope_settings(reply: &[u8]) -> RawScopeSettings {
+    let channel = |at: usize| RawChannelSettings {
+        enabled: reply[at] != 0,
+        coupling: reply[at + 1],
+        probe: reply[at + 2],
+        bandwidth_limit: reply[at + 3] != 0,
+        scale: reply[at + 4],
+        offset: reply[at + 5],
+    };
+    RawScopeSettings {
+        channels: [channel(4), channel(10)],
+        running: reply[16] != 0,
+        time_scale: reply[18],
+        time_offset: i16::from_le_bytes([reply[19], reply[20]]),
+        trigger_source: reply[21],
+        trigger_slope: reply[22],
+        trigger_mode: reply[23],
+        trigger_level: reply[24],
+    }
 }
 
 impl Hantek2D42Error {
@@ -1000,24 +1064,7 @@ impl Hantek2D42 {
             });
         }
 
-        let channel = |at: usize| RawChannelSettings {
-            enabled: reply[at] != 0,
-            coupling: reply[at + 1],
-            probe: reply[at + 2],
-            bandwidth_limit: reply[at + 3] != 0,
-            scale: reply[at + 4],
-            offset: reply[at + 5],
-        };
-        Ok(RawScopeSettings {
-            channels: [channel(4), channel(10)],
-            running: reply[16] != 0,
-            time_scale: reply[18],
-            time_offset: reply[19],
-            trigger_source: reply[20],
-            trigger_slope: reply[21],
-            trigger_mode: reply[22],
-            trigger_level: reply[24],
-        })
+        Ok(parse_scope_settings(&reply))
     }
 
     /// ================================================================== SCOPE
@@ -1124,16 +1171,11 @@ impl Hantek2D42 {
             })
     }
 
+    /// Makes the device trigger on a channel. The trigger level stays where
+    /// it is on the screen, which is another voltage if the channels differ
+    /// in scale, probe or position.
     pub fn set_trigger_source(&mut self, channel_no: usize) -> Result<(), Hantek2D42Error> {
         self.assert_channel_no(channel_no);
-
-        let scale = self.config.channel_scale[&channel_no]
-            .as_ref()
-            .map(|it| it.raw_value());
-        if scale.is_none() {
-            return Err(Hantek2D42Error::TriggerLevelAdjustmentError);
-        }
-        let scale = scale.unwrap();
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(SCOPE_TRIGGER_SOURCE)
@@ -1148,8 +1190,8 @@ impl Hantek2D42 {
             })
             .map(|_| {
                 self.config.trigger_source_channel = Some(channel_no);
-                self.config.trigger_level_adjustment =
-                    Some(Adjustment::new(4.0 * scale, -4.0 * scale));
+                // Those of the other channel.
+                self.config.trigger_level_adjustment = None;
             })
     }
 
@@ -1198,6 +1240,15 @@ impl Hantek2D42 {
             })
     }
 
+    /// Sets the trigger level in volts, as the screen of the device reads
+    /// them: of the channel that is the trigger source, with its probe
+    /// setting.
+    ///
+    /// The device keeps the level as a position on its screen, see
+    /// [`Hantek2D42::set_trigger_level`]. What that is in volts depends on
+    /// the scale, the probe setting and the position of the channel: they
+    /// are read from the device. A level that is not on the screen is an
+    /// error.
     pub fn set_trigger_level_with_auto_adjustment(
         &mut self,
         trigger_level: f32,
@@ -1209,25 +1260,23 @@ impl Hantek2D42 {
             );
         }
 
-        let adjustment = self.config.trigger_level_adjustment.as_ref();
-        if adjustment.is_none() {
-            return Err(Hantek2D42Error::TriggerLevelAdjustmentError);
-        }
-        let adjustment = adjustment.unwrap();
-        if !adjustment.are_limits_sane() || adjustment.limits_are_zero() {
-            return Err(Hantek2D42Error::TriggerLevelAdjustmentError);
-        }
-
-        let dev_trigger_level = {
-            let mut dev_trigger_level = trigger_level - adjustment.lower;
-            dev_trigger_level *= 200.0;
-            dev_trigger_level /= adjustment.upper - adjustment.lower;
-            dev_trigger_level
-        };
-
-        self.set_trigger_level(dev_trigger_level as u8)
+        let settings = self.read_scope_settings()?;
+        let channel = settings
+            .channels
+            .get(settings.trigger_source as usize)
+            .ok_or(Hantek2D42Error::TriggerLevelAdjustmentError)?;
+        let (position, adjustment) = trigger_level_position(channel, trigger_level)
+            .ok_or(Hantek2D42Error::TriggerLevelAdjustmentError)?;
+        self.config.trigger_level_adjustment = Some(adjustment);
+        self.set_trigger_level(position.ok_or(Hantek2D42Error::TriggerLevelAdjustmentError)?)
     }
 
+    /// Sets the trigger level as the device keeps it: a position on the
+    /// screen, 0 to 200, 100 being its middle, 25 units per division.
+    ///
+    /// The device triggers where the signal of the source channel crosses
+    /// that position, so the level in volts is counted from the position of
+    /// the channel. Moving the channel moves the level along.
     pub fn set_trigger_level(&mut self, trigger_level: u8) -> Result<(), Hantek2D42Error> {
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(SCOPE_TRIGGER_LEVEL)
@@ -1628,5 +1677,69 @@ impl Hantek2D42 {
                 channel_no
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_settings_reply() {
+        // As a 2C72 sent it, but for the time offset, which was 50.
+        let reply = [
+            0x55, 0x19, 0x00, 0x15, 0x01, 0x01, 0x00, 0x01, 0x06, 0x64, 0x01, 0x01, 0x00, 0x00,
+            0x06, 0x31, 0x01, 0x00, 0x10, 0x16, 0xff, 0x01, 0x02, 0x01, 0x6c,
+        ];
+        let settings = parse_scope_settings(&reply);
+        assert_eq!(
+            settings.channels[1],
+            RawChannelSettings {
+                enabled: true,
+                coupling: 1,
+                probe: 0,
+                bandwidth_limit: false,
+                scale: 6,
+                offset: 0x31,
+            }
+        );
+        assert!(settings.running);
+        assert_eq!(settings.time_scale, 0x10);
+        assert_eq!(settings.time_offset, -234);
+        assert_eq!(settings.trigger_source, 1);
+        assert_eq!(settings.trigger_slope, 2);
+        assert_eq!(settings.trigger_mode, 1);
+        assert_eq!(settings.trigger_level, 108);
+    }
+
+    #[test]
+    fn trigger_level_in_volts() {
+        // 500 mV per division, x10 probe: 5 V per division, 0.2 V a unit.
+        // The channel is a division below the middle of the screen.
+        let channel = RawChannelSettings {
+            enabled: true,
+            coupling: SCOPE_VAL_COUPLING_DC,
+            probe: SCOPE_VAL_PROBE_X10,
+            bandwidth_limit: false,
+            scale: SCOPE_VAL_SCALE_500mV,
+            offset: 75,
+        };
+        let position = |volts| trigger_level_position(&channel, volts).unwrap().0;
+        assert_eq!(position(0.0), Some(75));
+        assert_eq!(position(5.0), Some(100));
+        assert_eq!(position(-3.0), Some(60));
+        assert_eq!(position(25.0), Some(200));
+        assert_eq!(position(-15.0), Some(0));
+        assert_eq!(position(25.2), None);
+        assert_eq!(position(-15.2), None);
+
+        let limits = trigger_level_position(&channel, 0.0).unwrap().1;
+        assert_eq!((limits.lower, limits.upper), (-15.0, 25.0));
+
+        let unknown = RawChannelSettings {
+            scale: 0x55,
+            ..channel
+        };
+        assert!(trigger_level_position(&unknown, 0.0).is_none());
     }
 }

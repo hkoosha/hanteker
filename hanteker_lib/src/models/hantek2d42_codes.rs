@@ -41,7 +41,15 @@ pub(crate) const SCOPE_OFFSET_TIME: u8 = 0x0F;
 pub(crate) const SCOPE_TRIGGER_SOURCE: u8 = 0x10;
 pub(crate) const SCOPE_TRIGGER_SLOPE: u8 = 0x11;
 pub(crate) const SCOPE_TRIGGER_MODE: u8 = 0x12;
+/// The level is a position on the screen, 100 being its middle, 25 units
+/// per division: where the signal of the source channel has to cross. The
+/// device triggers once the signal has been 10 units beyond it on the one
+/// side and gets to the other.
 pub(crate) const SCOPE_TRIGGER_LEVEL: u8 = 0x14;
+
+// Setting command 0x18 is the trigger level as 0x14, with the two bytes that
+// follow it telling how many units below and above the level the signal has
+// to have been, in place of the 10. Read from the firmware, never tried.
 
 /// Setting command, without a value: what the Auto key of the device does.
 /// The device does not answer until it is done.
