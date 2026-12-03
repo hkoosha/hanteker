@@ -2,19 +2,14 @@
 
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
-#[cfg(feature = "gui")]
-use std::hash::Hash;
 use std::time::Duration;
 
 #[cfg(feature = "cli")]
 use clap::ArgEnum;
-#[cfg(feature = "gui")]
-use druid::Data;
 use strum::IntoEnumIterator;
 use strum_macros::{Display, EnumIter, EnumString, EnumVariantNames};
 
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub struct Adjustment {
     pub upper: f32,
     pub lower: f32,
@@ -68,7 +63,6 @@ impl Adjustment {
 
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum DeviceFunction {
     Scope,
     AWG,
@@ -97,7 +91,6 @@ impl DeviceFunction {
 
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum RunningStatus {
     Start,
     Stop,
@@ -133,7 +126,6 @@ impl RunningStatus {
 
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum Coupling {
     AC,
     DC,
@@ -162,7 +154,6 @@ impl Coupling {
 
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum Probe {
     X1,
     X10,
@@ -193,7 +184,6 @@ impl Probe {
 #[allow(non_camel_case_types)]
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum Scale {
     mv10,
     mv20,
@@ -251,7 +241,6 @@ impl Scale {
 #[allow(non_camel_case_types)]
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum TimeScale {
     ns5,
     ns10,
@@ -312,7 +301,6 @@ impl TimeScale {
 #[allow(non_camel_case_types)]
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum TriggerSlope {
     Rising,
     Falling,
@@ -342,7 +330,6 @@ impl TriggerSlope {
 #[allow(non_camel_case_types)]
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum TriggerMode {
     Auto,
     Normal,
@@ -372,7 +359,6 @@ impl TriggerMode {
 #[allow(non_camel_case_types)]
 #[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum AwgType {
     Square,
     Ramp,
@@ -418,7 +404,6 @@ impl AwgType {
 /// What the multimeter measures. The order is the numbering of the device.
 #[derive(Display, Debug, Clone, Copy, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(ArgEnum))]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub enum DmmMode {
     AcA,
     DcA,
@@ -454,7 +439,6 @@ impl DmmMode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "gui", derive(Data))]
 pub struct TrapDuty {
     pub high: f32,
     pub low: f32,
@@ -557,160 +541,4 @@ impl HantekConfig {
             awg_running_status: None,
         }
     }
-}
-
-#[cfg(feature = "gui")]
-impl Data for HantekConfig {
-    fn same(&self, other: &Self) -> bool {
-        if self.timeout != other.timeout {
-            return false;
-        }
-
-        if self.device_function != other.device_function {
-            return false;
-        }
-
-        if self.enabled_channels != other.enabled_channels {
-            return false;
-        }
-        if self.channel_coupling != other.channel_coupling {
-            return false;
-        }
-        if self.channel_probe != other.channel_probe {
-            return false;
-        }
-        if self.channel_scale != other.channel_scale {
-            return false;
-        }
-        if self.channel_bandwidth_limit != other.channel_bandwidth_limit {
-            return false;
-        }
-
-        if !compare_map(
-            &self.channel_offset,
-            &other.channel_offset,
-            compare_some_f32,
-        ) {
-            return false;
-        }
-
-        if !compare_map(
-            &self.channel_offset_adjustment,
-            &other.channel_offset_adjustment,
-            compare_some_adjustment,
-        ) {
-            return false;
-        }
-
-        if self.time_scale != other.time_scale {
-            return false;
-        }
-        if !compare_some_f32(&self.time_offset, &other.time_offset) {
-            return false;
-        }
-        if !compare_some_adjustment(&self.time_offset_adjustment, &other.time_offset_adjustment) {
-            return false;
-        }
-
-        if self.running_status != other.running_status {
-            return false;
-        }
-        if self.trigger_source_channel != other.trigger_source_channel {
-            return false;
-        }
-        if self.trigger_slope != other.trigger_slope {
-            return false;
-        }
-        if self.trigger_mode != other.trigger_mode {
-            return false;
-        }
-
-        if !compare_some_adjustment(
-            &self.trigger_level_adjustment,
-            &other.trigger_level_adjustment,
-        ) {
-            return false;
-        }
-        if !compare_some_f32(&self.trigger_level, &other.trigger_level) {
-            return false;
-        }
-
-        if self.awg_type != other.awg_type {
-            return false;
-        }
-
-        if !compare_some_f32(&self.awg_frequency, &other.awg_frequency) {
-            return false;
-        }
-        if !compare_some_f32(&self.awg_amplitude, &other.awg_amplitude) {
-            return false;
-        }
-        if !compare_some_f32(&self.awg_offset, &other.awg_offset) {
-            return false;
-        }
-        if !compare_some_f32(&self.awg_duty_square, &other.awg_duty_square) {
-            return false;
-        }
-        if !compare_some_f32(&self.awg_duty_ramp, &other.awg_duty_ramp) {
-            return false;
-        }
-        if !compare_some_trap_duty(&self.awg_duty_trap, &other.awg_duty_trap) {
-            return false;
-        }
-        if self.awg_running_status != other.awg_running_status {
-            return false;
-        }
-
-        true
-    }
-}
-
-#[cfg(feature = "gui")]
-fn compare_some_trap_duty(t0: &Option<TrapDuty>, t1: &Option<TrapDuty>) -> bool {
-    if t0.is_some() != t1.is_some() {
-        false
-    } else if t0.is_some() {
-        let t0 = t0.as_ref().unwrap();
-        let t1 = t1.as_ref().unwrap();
-        t0.same(t1)
-    } else {
-        true
-    }
-}
-
-#[cfg(feature = "gui")]
-fn compare_some_f32(f0: &Option<f32>, f1: &Option<f32>) -> bool {
-    if f0.is_some() != f1.is_some() {
-        false
-    } else if f0.is_some() {
-        let f0 = f0.unwrap().to_bits();
-        let f1 = f1.unwrap().to_bits();
-        f0 == f1
-    } else {
-        true
-    }
-}
-
-#[cfg(feature = "gui")]
-fn compare_some_adjustment(a0: &Option<Adjustment>, a1: &Option<Adjustment>) -> bool {
-    if a0.is_some() != a1.is_some() {
-        false
-    } else if a0.is_some() {
-        let a0 = a0.as_ref().unwrap();
-        let a1 = a1.as_ref().unwrap();
-        a0.same(a1)
-    } else {
-        true
-    }
-}
-
-#[cfg(feature = "gui")]
-fn compare_map<K: std::cmp::Eq + Hash, V>(
-    m0: &HashMap<K, V>,
-    m1: &HashMap<K, V>,
-    comparator: impl Fn(&V, &V) -> bool,
-) -> bool {
-    m0.len() == m1.len()
-        && m0.keys().all(|k| m1.contains_key(k))
-        && m0.iter().all(|(k0, v0)| comparator(v0, &m1[k0]))
 }
