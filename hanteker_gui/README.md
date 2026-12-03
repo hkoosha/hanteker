@@ -41,6 +41,10 @@ and frequency, period and duty cycle if the screen holds a whole period.
 drag where needed. Times are read from the trigger point, voltages in the
 scale of each channel.
 
+`CSV` saves the samples on the screen: the time from the trigger point in
+seconds, then the volts of each channel. `PNG` saves a picture of the
+screen as it is when the button is pressed.
+
 The `Generator` tab is for the models that have one, the 2D42 and 2D72. Its
 controls take over what the generator is set to, changes go to the device as
 they are made, within what the device lets choose with its own keys. The
