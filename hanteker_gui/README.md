@@ -5,6 +5,8 @@ Linux, Mac and Windows. Built with [egui](https://github.com/emilk/egui).
 
     cargo run --release -p hanteker_gui
 
+![The scope: a square wave with measurements and cursors](screenshots/time.png)
+
 On connect the controls take over the settings of the device. What is
 changed on the device itself afterwards they take over when the window gets
 the focus or the pointer. The device does not tell, it has to be asked, and
@@ -18,6 +20,8 @@ has nothing to do but to answer, and sends captures about a hundred times as
 fast. `Stop` unlocks it, and leaves the scope running or stopped as it was
 before. `Single` takes one capture and leaves the scope stopped with it, and
 so does `Run` if the trigger mode is `Single`.
+
+![The multimeter: a reading with minimum, maximum and average](screenshots/multimeter.png)
 
 The device is unlocked when the program ends, also if it is ended with a
 signal, by Ctrl-C or by its terminal being closed. If it gets killed in a way
@@ -75,6 +79,8 @@ of one volt RMS: it is made of all 1200 samples of the capture with a Hann
 window, and the highest peak is marked and told below. The markers and the
 cursors are those of `Time` alone.
 
+![The spectrum of the square wave, its peak marked](screenshots/spectrum.png)
+
 `Math` adds a trace computed from both channels, in volts: their sum, their
 difference or their product. It is drawn around the centre of the screen, at
 the larger of the two scales, or at the product of the scales if it is one.
@@ -90,3 +96,5 @@ they are made, within what the device lets choose with its own keys. The
 picture shows what the settings make, drawn the way the device computes it:
 it is not a measurement. Whether the output is on the device does not tell,
 so that is only known once it is turned on or off here.
+
+![The Generator tab, without a device](screenshots/generator.png)
