@@ -21,6 +21,10 @@ const GRID: Color32 = Color32::from_rgb(0x2a, 0x33, 0x3a);
 const AXIS: Color32 = Color32::from_rgb(0x55, 0x63, 0x6e);
 const TEXT: Color32 = Color32::from_rgb(0xc8, 0xd0, 0xd6);
 pub const CURSOR_COLOR: Color32 = Color32::from_rgb(0xe8, 0x8a, 0xd8);
+pub const MATH_COLOR: Color32 = Color32::from_rgb(0xff, 0x8a, 0x65);
+
+/// The channel number of the trace that is computed from the channels.
+pub const MATH_CHANNEL: usize = 3;
 
 pub struct Trace {
     /// 1-based channel number.
@@ -38,6 +42,8 @@ pub struct Trace {
     /// are close enough to do without.
     pub curve: Vec<f32>,
     pub curve_step: usize,
+    /// All the samples of the capture, those beyond the screen included.
+    pub whole: Vec<f32>,
 }
 
 /// Samples this many per division or more need no curve between them.
@@ -149,6 +155,7 @@ pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
                 divs: divs[first..end].to_vec(),
                 per_div,
                 start_div: (first as f32 - left) / per_div,
+                whole: divs,
             }
         })
         .collect()
@@ -163,6 +170,8 @@ pub struct Marker {
 
 pub struct ScreenInfo<'a> {
     pub traces: &'a [Trace],
+    /// The trace computed from those, if there is one.
+    pub math: Option<&'a Trace>,
     /// Horizontal divisions shown.
     pub h_divs: usize,
     /// Zero level of each enabled channel, shown on the left edge.
@@ -244,8 +253,12 @@ fn snap(div: f32, limit: f32) -> f32 {
     ((div * UNITS_PER_DIV).round() / UNITS_PER_DIV).clamp(-limit, limit)
 }
 
-fn color_of(channel: usize) -> Color32 {
-    CHANNEL_COLORS[(channel - 1) % CHANNEL_COLORS.len()]
+pub fn color_of(channel: usize) -> Color32 {
+    if channel == MATH_CHANNEL {
+        MATH_COLOR
+    } else {
+        CHANNEL_COLORS[(channel - 1) % CHANNEL_COLORS.len()]
+    }
 }
 
 /// Paints the screen. The markers on its edges can be dragged, and double
@@ -417,7 +430,7 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAct
 
     // Traces, clipped to the graticule.
     let trace_painter = painter.with_clip_rect(rect);
-    for trace in info.traces {
+    for trace in info.traces.iter().chain(info.math) {
         if trace.divs.len() < 2 {
             continue;
         }
@@ -679,6 +692,124 @@ pub fn show_waveform(ui: &mut egui::Ui, size: egui::Vec2, info: &Waveform) {
     );
 }
 
+/// A line of a [`Graph`]: its points are in divisions from the left and
+/// from the bottom edge.
+pub struct GraphLine {
+    pub color: Color32,
+    pub points: Vec<[f32; 2]>,
+}
+
+/// What [`show_graph`] paints: something that is not volts over time.
+pub struct Graph<'a> {
+    pub h_divs: usize,
+    pub v_divs: usize,
+    /// Make the divisions as wide as high, as the scales of both axes are
+    /// of a kind.
+    pub square: bool,
+    /// Draw the axes through the centre.
+    pub axes: bool,
+    pub lines: &'a [GraphLine],
+    /// A point to mark, as those of the lines.
+    pub mark: Option<[f32; 2]>,
+    /// Labels below the bottom edge, at divisions from the left.
+    pub x_labels: &'a [(f32, String)],
+    /// Labels left of the left edge, at divisions from the bottom.
+    pub y_labels: &'a [(f32, String)],
+    /// Text in the middle, if there is nothing to draw.
+    pub message: Option<&'a str>,
+    /// Text in the top left corner.
+    pub caption: &'a str,
+    /// Text in the top right corner.
+    pub state: &'a str,
+    pub state_color: Color32,
+}
+
+pub fn show_graph(ui: &mut egui::Ui, size: egui::Vec2, info: &Graph) {
+    let (response, painter) = ui.allocate_painter(size, Sense::hover());
+    let outer = response.rect;
+    painter.rect_filled(outer, 4.0, BACKGROUND);
+
+    // Room for the captions on top and for the labels left and below.
+    let room = Rect::from_min_max(outer.min + vec2(52.0, 22.0), outer.max - vec2(18.0, 22.0));
+    let (h_divs, v_divs) = (info.h_divs.max(1) as f32, info.v_divs.max(1) as f32);
+    if room.width() < 50.0 || room.height() < 50.0 {
+        return;
+    }
+    let mut div = vec2(room.width() / h_divs, room.height() / v_divs);
+    if info.square {
+        div = egui::Vec2::splat(div.x.min(div.y));
+    }
+    let rect = Rect::from_center_size(room.center(), vec2(div.x * h_divs, div.y * v_divs));
+    let at = |[x, y]: [f32; 2]| pos2(rect.left() + x * div.x, rect.bottom() - y * div.y);
+
+    let grid = Stroke::new(1.0, GRID);
+    let axis = Stroke::new(1.0, AXIS);
+    for i in 1..info.h_divs {
+        painter.vline(rect.left() + i as f32 * div.x, rect.y_range(), grid);
+    }
+    for i in 1..info.v_divs {
+        painter.hline(rect.x_range(), rect.top() + i as f32 * div.y, grid);
+    }
+    if info.axes {
+        painter.vline(rect.center().x, rect.y_range(), axis);
+        painter.hline(rect.x_range(), rect.center().y, axis);
+    }
+    painter.rect_stroke(rect, 0.0, axis, StrokeKind::Outside);
+
+    let small = FontId::proportional(11.0);
+    for (x, label) in info.x_labels {
+        let align = if *x <= 0.0 {
+            Align2::LEFT_TOP
+        } else if *x >= h_divs {
+            Align2::RIGHT_TOP
+        } else {
+            Align2::CENTER_TOP
+        };
+        let pos = at([*x, 0.0]) + vec2(0.0, 4.0);
+        painter.text(pos, align, label, small.clone(), TEXT);
+    }
+    for (y, label) in info.y_labels {
+        let pos = at([0.0, *y]) - vec2(6.0, 0.0);
+        painter.text(pos, Align2::RIGHT_CENTER, label, small.clone(), TEXT);
+    }
+
+    let clipped = painter.with_clip_rect(rect);
+    for line in info.lines {
+        if line.points.len() < 2 {
+            continue;
+        }
+        let points: Vec<Pos2> = line.points.iter().map(|&point| at(point)).collect();
+        clipped.add(Shape::line(points, Stroke::new(1.5, line.color)));
+    }
+    if let Some(mark) = info.mark {
+        clipped.circle_stroke(at(mark), 5.0, Stroke::new(1.5, CURSOR_COLOR));
+    }
+    if let Some(message) = info.message {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            message,
+            FontId::proportional(13.0),
+            TEXT,
+        );
+    }
+
+    painter.text(
+        pos2(rect.left(), outer.top() + 5.0),
+        Align2::LEFT_TOP,
+        info.caption,
+        FontId::proportional(12.0),
+        TEXT,
+    );
+    painter.text(
+        pos2(rect.right(), outer.top() + 5.0),
+        Align2::RIGHT_TOP,
+        info.state,
+        FontId::proportional(12.0),
+        info.state_color,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,6 +827,7 @@ mod tests {
         let traces = decode(&capture(vec![1, 2]), 100.0);
         assert_eq!(traces.len(), 2);
         assert_eq!(traces[1].divs.len(), 1200);
+        assert_eq!(traces[1].whole, traces[1].divs);
         assert_eq!(traces[1].start_div, 0.0);
     }
 
@@ -714,6 +846,7 @@ mod tests {
         // between 607 and 608.
         let trace = &decode(&capture(vec![1]), 1.25)[0];
         assert_eq!(trace.divs.len(), 17);
+        assert_eq!(trace.whole.len(), 1200);
         assert!((trace.start_div + 0.4).abs() < 1e-6);
         let last = trace.start_div + 16.0 / trace.per_div;
         assert!((last - 12.4).abs() < 1e-5);

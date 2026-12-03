@@ -6,18 +6,27 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui::{self, ColorImage, Rect};
 
+use crate::analysis::Math;
 use crate::screen::Trace;
 use crate::settings::{probe_factor, scale_volts, time_scale_secs, Settings, H_DIVS};
 
 /// The samples on the screen as CSV: the time from the trigger point in
-/// seconds, then the volts of each channel.
+/// seconds, then the volts of each channel, then the math trace if there is
+/// one.
 ///
 /// Scaled with `settings`, as everything read off the screen is: they are
 /// taken to be those the capture was made with.
-pub fn csv(traces: &[Trace], settings: &Settings) -> String {
+pub fn csv(traces: &[Trace], settings: &Settings, math: Option<&Math>) -> String {
     let mut text = String::from("time_s");
     for trace in traces {
         let _ = write!(text, ",ch{}_v", trace.channel);
+    }
+    if let Some(math) = math {
+        text += if math.unit == "V" {
+            ",math_v"
+        } else {
+            ",math_v2"
+        };
     }
     text.push('\n');
 
@@ -42,6 +51,14 @@ pub fn csv(traces: &[Trace], settings: &Settings) -> String {
             match trace.divs.get(idx) {
                 Some(div) => {
                     let _ = write!(text, ",{:.5}", (div - offset) * volts_per_div);
+                }
+                None => text.push(','),
+            }
+        }
+        if let Some(math) = math {
+            match math.trace.divs.get(idx) {
+                Some(div) => {
+                    let _ = write!(text, ",{:.5}", div * math.per_div);
                 }
                 None => text.push(','),
             }
@@ -115,6 +132,7 @@ pub fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::{math, MathOp, Volts};
     use crate::device::Capture;
     use crate::screen::decode;
     use hanteker_lib::device::cfg::{Scale, TimeScale};
@@ -139,7 +157,8 @@ mod tests {
             channels: vec![1, 2],
             data,
         };
-        let text = csv(&decode(&capture, 100.0), &settings);
+        let traces = decode(&capture, 100.0);
+        let text = csv(&traces, &settings, None);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1201);
         assert_eq!(lines[0], "time_s,ch1_v,ch2_v");
@@ -147,11 +166,24 @@ mod tests {
         assert_eq!(lines[1], "-7.000000e-6,0.00000,0.20000");
         assert_eq!(lines[701], "0.000000e0,0.00000,0.20000");
         assert_eq!(lines[1200], "4.990000e-6,0.00000,0.20000");
+
+        let volts = |per_div| Volts {
+            offset_div: 0.0,
+            per_div,
+        };
+        let math = math(
+            MathOp::Sub,
+            [(&traces[0], volts(1.0)), (&traces[1], volts(0.1))],
+        );
+        let text = csv(&traces, &settings, math.as_ref());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "time_s,ch1_v,ch2_v,math_v");
+        assert_eq!(lines[1], "-7.000000e-6,0.00000,0.20000,-0.10000");
     }
 
     #[test]
     fn csv_empty() {
-        assert_eq!(csv(&[], &Settings::default()), "time_s\n");
+        assert_eq!(csv(&[], &Settings::default(), None), "time_s\n");
     }
 
     #[test]
