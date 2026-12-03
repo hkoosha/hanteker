@@ -570,16 +570,39 @@ impl HantekerApp {
                     self.error = None;
                 }
             }
-            (None, Some(notice)) => {
-                ui.label(notice);
-            }
-            (None, None) => {
-                ui.weak(match self.link {
-                    Link::Connected(_) => "Ready",
-                    _ => "Connect a Hantek 2xx2 handheld oscilloscope over USB and press Connect",
-                });
+            (None, notice) => {
+                self.state_hint(ui);
+                if let Some(notice) = notice {
+                    ui.separator();
+                    ui.label(notice);
+                }
             }
         });
+    }
+
+    /// What state the program is in and what to do about it.
+    fn state_hint(&self, ui: &mut egui::Ui) {
+        if !self.connected() {
+            ui.weak("Connect a Hantek 2xx2 handheld oscilloscope over USB and press Connect");
+            return;
+        }
+        let run = match self.settings.function {
+            DeviceFunction::Scope => "capture",
+            DeviceFunction::DMM => "read the multimeter",
+            DeviceFunction::AWG => {
+                ui.weak("Ready");
+                return;
+            }
+        };
+        if self.mode == AcquireMode::Stop {
+            ui.label(RichText::new("Stopped.").strong().color(WARN_COLOR));
+            ui.weak(format!(
+                "The device is free to use by its own keys. Press Run to {run} here: that \
+                 locks its keys and its screen until Stop."
+            ));
+        } else {
+            ui.weak("Running. The keys and the screen of the device are locked until Stop.");
+        }
     }
 
     /// Asks the user where to save `contents` and saves them there.
@@ -958,34 +981,6 @@ impl HantekerApp {
                 state_color,
             },
         );
-    }
-
-    /// Says why nothing moves while stopped, and what Run does.
-    fn stopped_banner(&self, ui: &mut egui::Ui) {
-        if !self.connected() || self.mode != AcquireMode::Stop {
-            return;
-        }
-        let run = match self.settings.function {
-            DeviceFunction::Scope => "capture",
-            DeviceFunction::DMM => "read the multimeter",
-            DeviceFunction::AWG => return,
-        };
-        egui::Frame::new()
-            .fill(WARN_COLOR.gamma_multiply(0.15))
-            .stroke(egui::Stroke::new(1.0, WARN_COLOR.gamma_multiply(0.6)))
-            .corner_radius(4)
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Stopped.").strong().color(WARN_COLOR));
-                    ui.label(format!(
-                        "The device is free to use by its own keys. Press Run to {run} \
-                         here: that locks its keys and its screen until Stop."
-                    ));
-                });
-            });
-        ui.add_space(6.0);
     }
 
     fn scope(&mut self, ui: &mut egui::Ui) {
@@ -1572,13 +1567,10 @@ impl eframe::App for HantekerApp {
                     });
                 });
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.stopped_banner(ui);
-            match self.settings.function {
-                DeviceFunction::DMM => self.dmm_view(ui),
-                DeviceFunction::AWG => self.awg_view(ui),
-                DeviceFunction::Scope => self.scope(ui),
-            }
+        egui::CentralPanel::default().show(ui, |ui| match self.settings.function {
+            DeviceFunction::DMM => self.dmm_view(ui),
+            DeviceFunction::AWG => self.awg_view(ui),
+            DeviceFunction::Scope => self.scope(ui),
         });
 
         self.sync();
