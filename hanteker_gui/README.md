@@ -1,0 +1,16 @@
+# Hanteker GUI
+
+GUI for Hantek 2xx2 handheld oscilloscopes (2C42, 2C72, 2D42, 2D72), for
+Linux, Mac and Windows. Built with [egui](https://github.com/emilk/egui).
+
+    cargo run --release -p hanteker_gui
+
+On connect the controls take over the settings of the device.
+
+`Multimeter` in the toolbar switches the device to its multimeter and shows
+the reading, with minimum, maximum and average.
+
+The device sends captured data slowly, under 1000 samples per second, and
+pauses its acquisition meanwhile. The `Window` setting chooses how much to
+capture around the trigger point: 12 divisions is the whole screen of the
+device, a narrower window updates faster.

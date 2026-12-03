@@ -3,4 +3,5 @@
 members = [
     "hanteker_lib",
     "hanteker_cli",
+    "hanteker_gui",
 ]
