@@ -19,8 +19,14 @@ pub const NUM_CHANNELS: usize = 2;
 pub const V_DIVS: f32 = 8.0;
 /// Horizontal divisions on the screen of the device.
 pub const H_DIVS: f32 = 12.0;
-/// Captured samples per horizontal division, whatever the time base.
+/// Captured samples per horizontal division, down to the time base at which
+/// the device samples as fast as it can: see [`samples_per_div`].
 pub const SAMPLES_PER_DIV: usize = 100;
+/// The time between two samples at the time bases too fast for
+/// [`SAMPLES_PER_DIV`], in seconds: 250 million samples per second.
+const FASTEST_SAMPLE_SECS: f64 = 4e-9;
+/// The slowest of these time bases is below this many seconds per division.
+const FASTEST_SAMPLED_SECS: f64 = 500e-9;
 /// Device units per division, for offsets and trigger level.
 pub const UNITS_PER_DIV: f32 = 25.0;
 
@@ -477,6 +483,20 @@ pub fn time_scale_secs(scale: &TimeScale) -> f64 {
     number.parse::<f64>().unwrap_or(1.0) * factor
 }
 
+/// Captured samples per horizontal division at a time base.
+///
+/// Below 500 ns per division the device can not sample any faster. It still
+/// sends as many samples, around the centre of the screen, of which fewer and
+/// fewer are on the screen: one and a quarter per division at 5 ns.
+pub fn samples_per_div(scale: &TimeScale) -> f32 {
+    let secs = time_scale_secs(scale);
+    if secs < FASTEST_SAMPLED_SECS {
+        (secs / FASTEST_SAMPLE_SECS) as f32
+    } else {
+        SAMPLES_PER_DIV as f32
+    }
+}
+
 pub fn pretty_unit(value: &impl Display) -> String {
     let raw = value.to_string();
     let split = raw.find(|c: char| c.is_ascii_digit()).unwrap_or(raw.len());
@@ -603,6 +623,15 @@ mod tests {
         assert_eq!(awg.shape(0.9), Some(-1.0));
         awg.waveform = AwgType::Arb2;
         assert_eq!(awg.shape(0.5), None);
+    }
+
+    #[test]
+    fn sample_rates() {
+        assert_eq!(samples_per_div(&TimeScale::s1), 100.0);
+        assert_eq!(samples_per_div(&TimeScale::ns500), 100.0);
+        assert_eq!(samples_per_div(&TimeScale::ns200), 50.0);
+        assert_eq!(samples_per_div(&TimeScale::ns50), 12.5);
+        assert_eq!(samples_per_div(&TimeScale::ns5), 1.25);
     }
 
     #[test]

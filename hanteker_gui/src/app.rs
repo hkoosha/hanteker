@@ -10,8 +10,8 @@ use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
 use crate::measure;
 use crate::screen::{self, Marker, ScreenInfo, Trace, Waveform, CHANNEL_COLORS};
 use crate::settings::{
-    format_volts, pretty_unit, probe_factor, scale_volts, time_scale_secs, AwgSettings, Settings,
-    H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, V_DIVS,
+    format_volts, pretty_unit, probe_factor, samples_per_div, scale_volts, time_scale_secs,
+    AwgSettings, Settings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, V_DIVS,
 };
 
 const OK_COLOR: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x6a);
@@ -244,7 +244,8 @@ impl HantekerApp {
                     }
                 }
                 Event::Capture(capture) => {
-                    self.traces = screen::decode(&capture);
+                    self.traces =
+                        screen::decode(&capture, samples_per_div(&self.settings.time_scale));
                     self.waiting = false;
                     self.rate_count += 1;
                 }
@@ -834,12 +835,6 @@ impl HantekerApp {
             })
             .collect();
 
-        // Show as many divisions as the data on screen covers.
-        let h_divs = match self.traces.first() {
-            Some(trace) if !trace.divs.is_empty() => trace.divs.len() / SAMPLES_PER_DIV,
-            _ => H_DIVS as usize,
-        };
-
         // The measurements of each trace and the two rows of cursors.
         let readout_height = 24.0 * (self.traces.len().max(1) + 2) as f32;
         let mut size = ui.available_size();
@@ -850,7 +845,7 @@ impl HantekerApp {
             size,
             &ScreenInfo {
                 traces: &self.traces,
-                h_divs,
+                h_divs: H_DIVS as usize,
                 offsets: &offsets,
                 trigger: Some(Marker {
                     channel: settings.trigger_source,
@@ -1027,8 +1022,8 @@ impl HantekerApp {
             ui.weak("No data captured yet.");
             return;
         }
-        let secs_per_sample = time_scale_secs(&self.settings.time_scale) / SAMPLES_PER_DIV as f64;
         for trace in &self.traces {
+            let secs_per_sample = time_scale_secs(&self.settings.time_scale) / trace.per_div as f64;
             let Some((min, max, mean)) = trace.min_max_mean() else {
                 continue;
             };
