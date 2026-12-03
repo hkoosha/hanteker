@@ -162,8 +162,10 @@ pub struct HantekerApp {
 
 impl HantekerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let device = DeviceHandle::spawn(cc.egui_ctx.clone());
+
         Self {
-            device: DeviceHandle::spawn(cc.egui_ctx.clone()),
+            device,
             link: Link::Disconnected,
             settings: Settings::default(),
             applied: None,
@@ -473,13 +475,7 @@ impl HantekerApp {
 
             // Run captures with the scope and reads the multimeter.
             let scope = self.settings.function == DeviceFunction::Scope;
-            let can_acquire = self.connected()
-                && match self.settings.function {
-                    DeviceFunction::Scope => !self.settings.enabled_channels().is_empty(),
-                    DeviceFunction::DMM => true,
-                    DeviceFunction::AWG => false,
-                };
-            ui.add_enabled_ui(can_acquire && !self.auto_setting, |ui| {
+            ui.add_enabled_ui(self.can_acquire(), |ui| {
                 let running = self.mode == AcquireMode::Run;
                 let label = if running { "Stop" } else { "Run" };
                 if ui
@@ -488,32 +484,27 @@ impl HantekerApp {
                             .selected(running)
                             .min_size(egui::vec2(64.0, 0.0)),
                     )
+                    .on_hover_text("Space")
                     .clicked()
                 {
-                    self.mode = if running {
-                        AcquireMode::Stop
-                    } else {
-                        AcquireMode::Run
-                    };
+                    self.toggle_run();
                 }
                 if ui
-                    .add_enabled(!running && scope, egui::Button::new("Single"))
+                    .add_enabled(self.can_single(), egui::Button::new("Single"))
+                    .on_hover_text("One capture, then stop. S")
                     .clicked()
                 {
-                    // Make sure the request is seen as a new one.
-                    self.sent_acquire = None;
-                    self.mode = AcquireMode::Single;
+                    self.single();
                 }
                 if ui
                     .add_enabled(scope, egui::Button::new("Auto"))
                     .on_hover_text(
                         "Lets the device find settings that show the signal, as its Auto key \
-                         does. It takes about a quarter of a minute.",
+                         does. It takes about a quarter of a minute. A",
                     )
                     .clicked()
                 {
-                    self.auto_setting = true;
-                    self.device.send(Command::AutoSet);
+                    self.auto_set();
                 }
             });
             if self.auto_setting {
@@ -523,34 +514,23 @@ impl HantekerApp {
 
             if scope {
                 ui.separator();
-                ui.add_enabled_ui(!self.traces.is_empty() && !self.saving, |ui| {
+                ui.add_enabled_ui(self.can_export(), |ui| {
                     if ui
                         .button("CSV")
                         .on_hover_text(
                             "Saves the samples on the screen: the time from the trigger \
-                             point and the volts of each channel.",
+                             point and the volts of each channel. Ctrl+S",
                         )
                         .clicked()
                     {
-                        let math = self.math_trace();
-                        let text = export::csv(&self.traces, &self.settings, math.as_ref());
-                        self.save(ui.ctx(), text.into_bytes(), "csv");
+                        self.export_csv(ui.ctx());
                     }
                     if ui
                         .button("PNG")
-                        .on_hover_text("Saves a picture of the screen.")
+                        .on_hover_text("Saves a picture of the screen. Ctrl+P")
                         .clicked()
                     {
-                        // The picture is taken of the next frame. Where it
-                        // goes is asked once it is there, so it shows the
-                        // moment of the click.
-                        self.saving = true;
-                        let shots = self.shots.0.clone();
-                        let ctx = ui.ctx().clone();
-                        ui.ctx().request_screenshot(move |shot| {
-                            let _ = shots.send(shot);
-                            ctx.request_repaint();
-                        });
+                        self.export_png(ui.ctx());
                     }
                 });
             }
@@ -560,6 +540,114 @@ impl HantekerApp {
                 ui.label(format!("{:.1} captures/s", self.rate));
             }
         });
+    }
+
+    /// Whether Run, Single and Auto are to be had.
+    fn can_acquire(&self) -> bool {
+        self.connected()
+            && !self.auto_setting
+            && match self.settings.function {
+                DeviceFunction::Scope => !self.settings.enabled_channels().is_empty(),
+                DeviceFunction::DMM => true,
+                DeviceFunction::AWG => false,
+            }
+    }
+
+    fn can_single(&self) -> bool {
+        self.can_acquire()
+            && self.mode != AcquireMode::Run
+            && self.settings.function == DeviceFunction::Scope
+    }
+
+    fn can_export(&self) -> bool {
+        self.settings.function == DeviceFunction::Scope && !self.traces.is_empty() && !self.saving
+    }
+
+    fn toggle_run(&mut self) {
+        self.mode = if self.mode == AcquireMode::Run {
+            AcquireMode::Stop
+        } else {
+            AcquireMode::Run
+        };
+    }
+
+    fn single(&mut self) {
+        // Make sure the request is seen as a new one.
+        self.sent_acquire = None;
+        self.mode = AcquireMode::Single;
+    }
+
+    fn auto_set(&mut self) {
+        self.auto_setting = true;
+        self.device.send(Command::AutoSet);
+    }
+
+    fn export_csv(&mut self, ctx: &egui::Context) {
+        let math = self.math_trace();
+        let text = export::csv(&self.traces, &self.settings, math.as_ref());
+        self.save(ctx, text.into_bytes(), "csv");
+    }
+
+    fn export_png(&mut self, ctx: &egui::Context) {
+        // The picture is taken of the next frame. Where it goes is asked
+        // once it is there, so it shows the moment it was asked for.
+        self.saving = true;
+        let shots = self.shots.0.clone();
+        let repaint = ctx.clone();
+        ctx.request_screenshot(move |shot| {
+            let _ = shots.send(shot);
+            repaint.request_repaint();
+        });
+    }
+
+    /// The keys that do what the buttons do. Not while something is being
+    /// typed in.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let pressed = |modifiers: egui::Modifiers, key: egui::Key| {
+            ctx.input_mut(|input| input.consume_key(modifiers, key))
+        };
+        let plain = egui::Modifiers::NONE;
+        let command = egui::Modifiers::COMMAND;
+        let scope = self.settings.function == DeviceFunction::Scope;
+
+        if pressed(command, egui::Key::S) && self.can_export() {
+            self.export_csv(ctx);
+        }
+        if pressed(command, egui::Key::P) && self.can_export() {
+            self.export_png(ctx);
+        }
+        if pressed(plain, egui::Key::Space) && self.can_acquire() {
+            self.toggle_run();
+        }
+        if pressed(plain, egui::Key::S) && self.can_single() {
+            self.single();
+        }
+        if pressed(plain, egui::Key::A) && self.can_acquire() && scope {
+            self.auto_set();
+        }
+        if !scope || self.auto_setting {
+            return;
+        }
+
+        // The time bases are in order, the fastest first.
+        let scales: Vec<TimeScale> = TimeScale::my_iter().collect();
+        if let Some(at) = scales.iter().position(|s| *s == self.settings.time_scale) {
+            if pressed(plain, egui::Key::ArrowRight) && at > 0 {
+                self.settings.time_scale = scales[at - 1].clone();
+            }
+            if pressed(plain, egui::Key::ArrowLeft) && at + 1 < scales.len() {
+                self.settings.time_scale = scales[at + 1].clone();
+            }
+        }
+        for (key, channel) in [egui::Key::Num1, egui::Key::Num2].into_iter().zip(0..) {
+            if pressed(plain, key) {
+                let enabled = &mut self.settings.channels[channel].enabled;
+                *enabled = !*enabled;
+            }
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1543,6 +1631,7 @@ impl eframe::App for HantekerApp {
         self.handle_events();
         self.handle_export(ui.ctx());
         self.sync_on_attention(ui.ctx());
+        self.shortcuts(ui.ctx());
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
