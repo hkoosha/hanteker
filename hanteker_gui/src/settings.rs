@@ -300,6 +300,21 @@ pub fn probe_factor(probe: &Probe) -> f32 {
 
 /// Turns the library's identifier-like names (`mv500`, `us20`) into `500 mV`,
 /// `20 µs`.
+/// Seconds per horizontal division.
+pub fn time_scale_secs(scale: &TimeScale) -> f64 {
+    // The names are the unit followed by the number: `us20`.
+    let raw = scale.to_string();
+    let split = raw.find(|c: char| c.is_ascii_digit()).unwrap_or(raw.len());
+    let (unit, number) = raw.split_at(split);
+    let factor = match unit {
+        "ns" => 1e-9,
+        "us" => 1e-6,
+        "ms" => 1e-3,
+        _ => 1.0,
+    };
+    number.parse::<f64>().unwrap_or(1.0) * factor
+}
+
 pub fn pretty_unit(value: &impl Display) -> String {
     let raw = value.to_string();
     let split = raw.find(|c: char| c.is_ascii_digit()).unwrap_or(raw.len());
@@ -324,5 +339,19 @@ pub fn format_volts(volts: f32) -> String {
         format!("{:.2} V", volts)
     } else {
         format!("{:.1} V", volts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_scales() {
+        let close = |scale, secs: f64| (time_scale_secs(&scale) / secs - 1.0).abs() < 1e-9;
+        assert!(close(TimeScale::ns5, 5e-9));
+        assert!(close(TimeScale::us20, 20e-6));
+        assert!(close(TimeScale::ms1, 1e-3));
+        assert!(close(TimeScale::s500, 500.0));
     }
 }
