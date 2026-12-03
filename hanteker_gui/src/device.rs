@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use hanteker_lib::device::cfg::DeviceFunction;
 use hanteker_lib::device::usb::HantekUsbError;
-use hanteker_lib::models::hantek2d42::{DmmReading, Hantek2D42, Hantek2D42Error, RawScopeSettings};
+use hanteker_lib::models::hantek2d42::{
+    AwgReadback, DmmReading, Hantek2D42, Hantek2D42Error, RawScopeSettings,
+};
 use log::{debug, warn};
 
 use crate::settings::Action;
@@ -65,6 +67,9 @@ pub enum Event {
     Settings(RawScopeSettings),
     /// The function the device is in, read along with the settings.
     Function(DeviceFunction),
+    /// The generator settings, read while the device is switched to the
+    /// generator. `None` if the device does not tell them.
+    Awg(Option<AwgReadback>),
     /// The device refused to switch to this function: it does not have it.
     FunctionUnavailable(DeviceFunction),
     Capture(Capture),
@@ -424,6 +429,10 @@ impl Worker {
             }
         }
         let function = device.read_device_function();
+        let awg = match function {
+            Ok(DeviceFunction::AWG) => Some(device.read_awg_settings()),
+            _ => None,
+        };
         match device.read_scope_settings() {
             Ok(settings) => {
                 if let Ok(function) = function {
@@ -431,7 +440,15 @@ impl Worker {
                 }
                 self.emit(Event::Settings(settings));
             }
-            Err(error) => self.fail(error),
+            Err(error) => return self.fail(error),
+        }
+        match awg {
+            Some(Ok(awg)) => self.emit(Event::Awg(Some(awg))),
+            Some(Err(error)) => {
+                debug!("can not read the generator: {}", describe(&error));
+                self.emit(Event::Awg(None));
+            }
+            None => {}
         }
     }
 

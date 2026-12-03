@@ -11,6 +11,9 @@ pub(crate) const FUNC_DMM_SETTING: u16 = 0x0001;
 /// Makes the device send the multimeter reading, whatever the command.
 pub(crate) const FUNC_DMM_READ: u16 = 0x0101;
 pub(crate) const FUNC_AWG_SETTING: u16 = 0x0002;
+/// The commands under this function are those of `FUNC_AWG_SETTING` up to
+/// `AWG_TRAP_DUTY`: the device replies with what the setting is.
+pub(crate) const FUNC_AWG_READ: u16 = 0x0102;
 pub(crate) const FUNC_SCREEN_SETTING: u16 = 0x0003;
 /// Command 0 under this function makes the device tell which of its
 /// functions it is in, as a `SCREEN_VAL_`.

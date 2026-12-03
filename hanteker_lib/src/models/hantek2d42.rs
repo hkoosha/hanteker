@@ -35,6 +35,11 @@ const FUNCTION_SWITCH_TIMEOUT: Duration = Duration::from_millis(3000);
 const FUNCTION_SWITCH_RETRY_DELAY: Duration = Duration::from_millis(100);
 const REPLY_MARKER: u8 = 0x55;
 const SETTINGS_REPLY_LEN: usize = 25;
+const AWG_REPLY_LEN: usize = 10;
+
+/// The generator puts out no more than this many volts to either side of
+/// zero: amplitude and offset together have to stay within.
+pub const AWG_MAX_LEVEL: f32 = 2.5;
 const DMM_REPLY_LEN: usize = 14;
 
 #[derive(Error, Debug)]
@@ -93,6 +98,30 @@ pub struct RawScopeSettings {
     pub trigger_slope: u8,
     pub trigger_mode: u8,
     pub trigger_level: u8,
+}
+
+/// The generator settings, as read from the device. Whether its output is
+/// on the device does not tell.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AwgReadback {
+    pub awg_type: AwgType,
+    /// In Hz.
+    pub frequency: u32,
+    /// In volts.
+    pub amplitude: f32,
+    /// In volts.
+    pub offset: f32,
+    /// The part of a period the square wave is high, 0 to 1.
+    pub duty_square: f32,
+    /// The part of a period the ramp rises, 0 to 1.
+    pub duty_ramp: f32,
+    /// The parts of a period the trapezoid rises, is high and is low. It
+    /// falls for the rest. The device only works the low part out when the
+    /// trapezoid is set with its own keys: after
+    /// [`Hantek2D42::set_awg_duty_trap`] it is not right.
+    pub trap_rise: f32,
+    pub trap_high: f32,
+    pub trap_low: f32,
 }
 
 impl Hantek2D42Error {
@@ -1309,7 +1338,7 @@ impl Hantek2D42 {
     pub fn set_awg_amplitude(&mut self, amplitude: f32) -> Result<(), Hantek2D42Error> {
         // TODO sanitize amplitude?
 
-        let raw = (amplitude.abs() * 1000.0) as u16;
+        let raw = (amplitude.abs() * 1000.0).round() as u16;
         let sign = if amplitude.is_sign_negative() {
             1u16
         } else {
@@ -1334,7 +1363,7 @@ impl Hantek2D42 {
     pub fn set_awg_offset(&mut self, offset: f32) -> Result<(), Hantek2D42Error> {
         // TODO sanitize offset?
 
-        let raw = (offset.abs() * 1000.0) as u16;
+        let raw = (offset.abs() * 1000.0).round() as u16;
         let sign = if offset.is_sign_negative() {
             1u16
         } else {
@@ -1359,7 +1388,7 @@ impl Hantek2D42 {
     pub fn set_awg_duty_square(&mut self, duty: f32) -> Result<(), Hantek2D42Error> {
         // TODO sanitize duty?
 
-        let raw = (duty * 100.0) as u16;
+        let raw = (duty * 100.0).round() as u16;
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
             .set_cmd(AWG_SQUARE_DUTY)
             .set_val_u16(raw, 0)
@@ -1379,7 +1408,7 @@ impl Hantek2D42 {
     pub fn set_awg_duty_ramp(&mut self, duty: f32) -> Result<(), Hantek2D42Error> {
         // TODO sanitize duty?
 
-        let raw = (duty * 100.0) as u16;
+        let raw = (duty * 100.0).round() as u16;
 
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
             .set_cmd(AWG_RAMP_DUTY)
@@ -1397,6 +1426,11 @@ impl Hantek2D42 {
             })
     }
 
+    /// Sets the parts of a period the trapezoid rises, is high and falls,
+    /// each 0 to 1 and no more than 1 together. It is low for the rest.
+    ///
+    /// What is called `low` here is the falling part: that is what the
+    /// device makes of it.
     pub fn set_awg_duty_trap(
         &mut self,
         high: f32,
@@ -1405,9 +1439,9 @@ impl Hantek2D42 {
     ) -> Result<(), Hantek2D42Error> {
         // TODO sanitize high, low, rise?
 
-        let raw_high = (high * 100.0) as u8;
-        let raw_low = (low * 100.0) as u8;
-        let raw_rise = (rise * 100.0) as u8;
+        let raw_high = (high * 100.0).round() as u8;
+        let raw_low = (low * 100.0).round() as u8;
+        let raw_rise = (rise * 100.0).round() as u8;
 
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
             .set_cmd(AWG_TRAP_DUTY)
@@ -1457,6 +1491,82 @@ impl Hantek2D42 {
             .map(|_| {
                 self.config.awg_running_status = Some(RunningStatus::Stop);
             })
+    }
+
+    /// Asks the device for one of the generator settings: the bytes of its
+    /// value.
+    fn read_awg(&mut self, setting: u8) -> Result<[u8; 4], Hantek2D42Error> {
+        const FAILED_ACTION: &str = "reading generator settings";
+
+        let cmd: RawCommand = Self::cmd(FUNC_AWG_READ).set_cmd(setting).set_val0(0).into();
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
+            Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            }
+        })?;
+        // Marker, length, function group, command, value, marker.
+        if len != AWG_REPLY_LEN || reply[0] != REPLY_MARKER || reply[2] != 2 || reply[3] != setting
+        {
+            return Err(Hantek2D42Error::UnexpectedReply {
+                failed_action: FAILED_ACTION,
+            });
+        }
+        Ok([reply[4], reply[5], reply[6], reply[7]])
+    }
+
+    /// Reads the generator settings from the device. It answers on models
+    /// without a generator as well.
+    pub fn read_awg_settings(&mut self) -> Result<AwgReadback, Hantek2D42Error> {
+        let awg_type = match self.read_awg(AWG_TYPE)?[0] {
+            AWG_VAL_TYPE_SQUARE => AwgType::Square,
+            AWG_VAL_TYPE_RAMP => AwgType::Ramp,
+            AWG_VAL_TYPE_SIN => AwgType::Sin,
+            AWG_VAL_TYPE_TRAP => AwgType::Trap,
+            AWG_VAL_TYPE_ARB1 => AwgType::Arb1,
+            AWG_VAL_TYPE_ARB2 => AwgType::Arb2,
+            AWG_VAL_TYPE_ARB3 => AwgType::Arb3,
+            AWG_VAL_TYPE_ARB4 => AwgType::Arb4,
+            _ => {
+                return Err(Hantek2D42Error::UnexpectedReply {
+                    failed_action: "reading generator settings",
+                })
+            }
+        };
+        let frequency = u32::from_le_bytes(self.read_awg(AWG_FREQ)?);
+        let millivolts = |raw: [u8; 4]| u16::from_le_bytes([raw[0], raw[1]]) as f32 / 1000.0;
+        let amplitude = millivolts(self.read_awg(AWG_AMPLITUDE)?);
+        let raw = self.read_awg(AWG_OFFSET)?;
+        // The third byte tells a negative offset.
+        let offset = if raw[2] == 1 {
+            -millivolts(raw)
+        } else {
+            millivolts(raw)
+        };
+        let percent = |raw: u8| raw as f32 / 100.0;
+        let duty_square = percent(self.read_awg(AWG_SQUARE_DUTY)?[0]);
+        let duty_ramp = percent(self.read_awg(AWG_RAMP_DUTY)?[0]);
+        let trap = self.read_awg(AWG_TRAP_DUTY)?;
+
+        Ok(AwgReadback {
+            awg_type,
+            frequency,
+            amplitude,
+            offset,
+            duty_square,
+            duty_ramp,
+            trap_rise: percent(trap[0]),
+            trap_high: percent(trap[1]),
+            trap_low: percent(trap[2]),
+        })
     }
 
     ///=============================================================== INTERNAL

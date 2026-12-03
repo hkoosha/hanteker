@@ -9,7 +9,9 @@ use std::fmt::Display;
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::{Hantek2D42, Hantek2D42Error, RawScopeSettings};
+use hanteker_lib::models::hantek2d42::{
+    AwgReadback, Hantek2D42, Hantek2D42Error, RawScopeSettings, AWG_MAX_LEVEL,
+};
 
 pub const NUM_CHANNELS: usize = 2;
 
@@ -226,61 +228,221 @@ impl Settings {
     }
 }
 
-/// Signal generator settings. Unlike [`Settings`], these are not pushed on
-/// connect: not every model has a generator.
-#[derive(Clone, PartialEq)]
+/// Signal generator settings. Unlike [`Settings`] these are never pushed as
+/// a whole: they are taken from the device when it is switched to the
+/// generator, and changes are sent from then on.
+#[derive(Clone, PartialEq, Debug)]
 pub struct AwgSettings {
     pub waveform: AwgType,
-    pub frequency_hz: f32,
+    pub frequency_hz: u32,
     pub amplitude_v: f32,
     pub offset_v: f32,
-    pub duty_square: f32,
-    pub duty_ramp: f32,
-    pub trap_high: f32,
-    pub trap_low: f32,
-    pub trap_rise: f32,
+    /// The part of a period the square wave is high, in percent: the device
+    /// takes whole percents, here and below.
+    pub duty_square: u8,
+    /// The part of a period the ramp rises.
+    pub duty_ramp: u8,
+    /// The parts of a period the trapezoid rises, is high and falls. It is
+    /// low for the rest.
+    pub trap_rise: u8,
+    pub trap_high: u8,
+    pub trap_fall: u8,
 }
 
 impl Default for AwgSettings {
     fn default() -> Self {
         Self {
             waveform: AwgType::Sin,
-            frequency_hz: 1000.0,
+            frequency_hz: 1000,
             amplitude_v: 1.0,
             offset_v: 0.0,
-            duty_square: 0.5,
-            duty_ramp: 0.5,
-            trap_high: 0.2,
-            trap_low: 0.2,
-            trap_rise: 0.3,
+            duty_square: 50,
+            duty_ramp: 50,
+            trap_rise: 25,
+            trap_high: 25,
+            trap_fall: 25,
         }
     }
 }
 
+fn percent(part: f32) -> u8 {
+    (part * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+fn millivolts(volts: f32) -> f32 {
+    (volts * 1000.0).round() / 1000.0
+}
+
 impl AwgSettings {
-    pub fn actions(&self) -> Vec<Action> {
-        let s = self.clone();
+    /// What the device reports.
+    pub fn from_readback(read: &AwgReadback) -> Self {
+        let rise = percent(read.trap_rise);
+        let high = percent(read.trap_high);
+        let low = percent(read.trap_low);
+        let mut settings = Self {
+            waveform: read.awg_type.clone(),
+            frequency_hz: read.frequency,
+            amplitude_v: read.amplitude,
+            offset_v: read.offset,
+            duty_square: percent(read.duty_square),
+            duty_ramp: percent(read.duty_ramp),
+            trap_rise: rise,
+            trap_high: high,
+            trap_fall: 100u8
+                .saturating_sub(rise)
+                .saturating_sub(high)
+                .saturating_sub(low),
+        };
+        settings.limit();
+        settings
+    }
+
+    /// Takes over what was changed on the device since these settings were
+    /// sent to it.
+    ///
+    /// The device cuts the numbers off when reporting, so a value just below
+    /// the one sent is the one sent. And it only works out the low part of
+    /// the trapezoid when that is set with its own keys: as long as the other
+    /// parts are those sent, the falling part is taken to be as well.
+    pub fn follow(&mut self, read: &AwgReadback) {
+        let read = Self::from_readback(read);
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
+
+        self.waveform = read.waveform;
+        // Above 16 MHz the frequency goes over the wire in steps of 2 Hz.
+        if self.frequency_hz.abs_diff(read.frequency_hz) > 1 {
+            self.frequency_hz = read.frequency_hz;
+        }
+        if (self.amplitude_v - read.amplitude_v).abs() > 0.0015 {
+            self.amplitude_v = read.amplitude_v;
+        }
+        if (self.offset_v - read.offset_v).abs() > 0.0015 {
+            self.offset_v = read.offset_v;
+        }
+        if !near(self.duty_square, read.duty_square) {
+            self.duty_square = read.duty_square;
+        }
+        if !near(self.duty_ramp, read.duty_ramp) {
+            self.duty_ramp = read.duty_ramp;
+        }
+        if !near(self.trap_rise, read.trap_rise) || !near(self.trap_high, read.trap_high) {
+            self.trap_rise = read.trap_rise;
+            self.trap_high = read.trap_high;
+            self.trap_fall = read.trap_fall;
+        }
+        self.limit();
+    }
+
+    /// Brings the settings within what the device lets choose with its own
+    /// keys. It checks nothing of what it is sent.
+    pub fn limit(&mut self) {
+        let max = self.waveform.max_frequency();
+        // The library sends the frequency as a float.
+        self.frequency_hz = (self.frequency_hz.clamp(1, max) as f32) as u32;
+        self.amplitude_v = millivolts(self.amplitude_v.clamp(0.0, AWG_MAX_LEVEL));
+        let room = AWG_MAX_LEVEL - self.amplitude_v;
+        self.offset_v = millivolts(self.offset_v.clamp(-room, room));
+        self.duty_square = self.duty_square.min(100);
+        self.duty_ramp = self.duty_ramp.min(100);
+        self.trap_rise = self.trap_rise.min(100);
+        self.trap_high = self.trap_high.min(100 - self.trap_rise);
+        self.trap_fall = self.trap_fall.min(100 - self.trap_rise - self.trap_high);
+    }
+
+    /// The part of a period the trapezoid is low.
+    pub fn trap_low(&self) -> u8 {
+        100u8
+            .saturating_sub(self.trap_rise)
+            .saturating_sub(self.trap_high)
+            .saturating_sub(self.trap_fall)
+    }
+
+    /// Device actions that bring the device from `applied` to `self`; all of
+    /// the settings if `applied` is `None`.
+    pub fn diff(&self, applied: Option<&Self>) -> Vec<Action> {
         let mut actions: Vec<Action> = Vec::new();
-        let waveform = s.waveform.clone();
-        actions.push(Box::new(move |d| d.set_awg_type(waveform)));
-        actions.push(Box::new(move |d| d.set_awg_frequency(s.frequency_hz)));
-        actions.push(Box::new(move |d| d.set_awg_amplitude(s.amplitude_v)));
-        actions.push(Box::new(move |d| d.set_awg_offset(s.offset_v)));
-        match s.waveform {
-            AwgType::Square => {
-                actions.push(Box::new(move |d| d.set_awg_duty_square(s.duty_square)));
-            }
-            AwgType::Ramp => {
-                actions.push(Box::new(move |d| d.set_awg_duty_ramp(s.duty_ramp)));
-            }
-            AwgType::Trap => {
-                actions.push(Box::new(move |d| {
-                    d.set_awg_duty_trap(s.trap_high, s.trap_low, s.trap_rise)
-                }));
-            }
-            _ => {}
+        let changed = |get: fn(&Self) -> f64| applied.is_none_or(|a| get(a) != get(self));
+
+        if applied.is_none_or(|a| a.waveform != self.waveform) {
+            let waveform = self.waveform.clone();
+            actions.push(Box::new(move |d| d.set_awg_type(waveform)));
+        }
+        if changed(|s| s.frequency_hz as f64) {
+            let frequency = self.frequency_hz as f32;
+            actions.push(Box::new(move |d| d.set_awg_frequency(frequency)));
+        }
+        if changed(|s| s.amplitude_v as f64) {
+            let amplitude = self.amplitude_v;
+            actions.push(Box::new(move |d| d.set_awg_amplitude(amplitude)));
+        }
+        if changed(|s| s.offset_v as f64) {
+            let offset = self.offset_v;
+            actions.push(Box::new(move |d| d.set_awg_offset(offset)));
+        }
+        if changed(|s| s.duty_square as f64) {
+            let duty = self.duty_square as f32 / 100.0;
+            actions.push(Box::new(move |d| d.set_awg_duty_square(duty)));
+        }
+        if changed(|s| s.duty_ramp as f64) {
+            let duty = self.duty_ramp as f32 / 100.0;
+            actions.push(Box::new(move |d| d.set_awg_duty_ramp(duty)));
+        }
+        if changed(|s| s.trap_rise as f64)
+            || changed(|s| s.trap_high as f64)
+            || changed(|s| s.trap_fall as f64)
+        {
+            let rise = self.trap_rise as f32 / 100.0;
+            let high = self.trap_high as f32 / 100.0;
+            let fall = self.trap_fall as f32 / 100.0;
+            // What the library calls low is the falling part.
+            actions.push(Box::new(move |d| d.set_awg_duty_trap(high, fall, rise)));
         }
         actions
+    }
+
+    /// The shape of the waveform: its level, -1 to 1, at `phase`, 0 to 1 of a
+    /// period. This is how the device computes it. `None` for the arbitrary
+    /// waveforms, which only the device knows.
+    pub fn shape(&self, phase: f32) -> Option<f32> {
+        // From -1 to 1 over `length`, at `at` of it.
+        let slope = |at: f32, length: f32| {
+            if length > 0.0 {
+                -1.0 + 2.0 * at / length
+            } else {
+                1.0
+            }
+        };
+        match self.waveform {
+            AwgType::Square => Some(if phase < self.duty_square as f32 / 100.0 {
+                1.0
+            } else {
+                -1.0
+            }),
+            AwgType::Ramp => {
+                let rise = self.duty_ramp as f32 / 100.0;
+                Some(if phase < rise {
+                    slope(phase, rise)
+                } else {
+                    -slope(phase - rise, 1.0 - rise)
+                })
+            }
+            AwgType::Sin => Some((phase * std::f32::consts::TAU).sin()),
+            AwgType::Trap => {
+                let rise = self.trap_rise as f32 / 100.0;
+                let high = self.trap_high as f32 / 100.0;
+                let fall = self.trap_fall as f32 / 100.0;
+                Some(if phase < rise {
+                    slope(phase, rise)
+                } else if phase < rise + high {
+                    1.0
+                } else if phase < rise + high + fall {
+                    -slope(phase - rise - high, fall)
+                } else {
+                    -1.0
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -345,6 +507,103 @@ pub fn format_volts(volts: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn readback(settings: &AwgSettings) -> AwgReadback {
+        AwgReadback {
+            awg_type: settings.waveform.clone(),
+            frequency: settings.frequency_hz,
+            amplitude: settings.amplitude_v,
+            offset: settings.offset_v,
+            duty_square: settings.duty_square as f32 / 100.0,
+            duty_ramp: settings.duty_ramp as f32 / 100.0,
+            trap_rise: settings.trap_rise as f32 / 100.0,
+            trap_high: settings.trap_high as f32 / 100.0,
+            trap_low: settings.trap_low() as f32 / 100.0,
+        }
+    }
+
+    #[test]
+    fn awg_limits() {
+        let mut awg = AwgSettings {
+            waveform: AwgType::Ramp,
+            frequency_hz: 30_000_000,
+            amplitude_v: 2.0,
+            offset_v: -1.0,
+            trap_rise: 60,
+            trap_high: 30,
+            trap_fall: 30,
+            ..AwgSettings::default()
+        };
+        awg.limit();
+        assert_eq!(awg.frequency_hz, 1_000_000);
+        assert_eq!(awg.amplitude_v, 2.0);
+        assert_eq!(awg.offset_v, -0.5);
+        assert_eq!((awg.trap_rise, awg.trap_high, awg.trap_fall), (60, 30, 10));
+        assert_eq!(awg.trap_low(), 0);
+    }
+
+    #[test]
+    fn awg_diff() {
+        let awg = AwgSettings::default();
+        assert_eq!(awg.diff(None).len(), 7);
+        assert!(awg.diff(Some(&awg)).is_empty());
+        let mut other = awg.clone();
+        other.trap_fall = 10;
+        other.frequency_hz = 50;
+        assert_eq!(other.diff(Some(&awg)).len(), 2);
+    }
+
+    #[test]
+    fn awg_readback() {
+        let mut awg = AwgSettings::default();
+        assert_eq!(AwgSettings::from_readback(&readback(&awg)), awg);
+
+        // Cut off by the device: still what was sent.
+        let mut read = readback(&awg);
+        read.amplitude = 0.999;
+        read.duty_square = 0.49;
+        let sent = awg.clone();
+        awg.follow(&read);
+        assert_eq!(awg, sent);
+
+        // The low part is stale, the other parts are as sent.
+        read.trap_low = 0.9;
+        awg.follow(&read);
+        assert_eq!(awg, sent);
+
+        // Changed with the keys of the device.
+        read.trap_rise = 0.1;
+        read.trap_high = 0.2;
+        read.trap_low = 0.3;
+        read.frequency = 440;
+        read.awg_type = AwgType::Trap;
+        awg.follow(&read);
+        assert_eq!((awg.trap_rise, awg.trap_high, awg.trap_fall), (10, 20, 40));
+        assert_eq!(awg.frequency_hz, 440);
+        assert_eq!(awg.waveform, AwgType::Trap);
+    }
+
+    #[test]
+    fn awg_shapes() {
+        let mut awg = AwgSettings {
+            waveform: AwgType::Square,
+            duty_square: 25,
+            ..AwgSettings::default()
+        };
+        assert_eq!(awg.shape(0.1), Some(1.0));
+        assert_eq!(awg.shape(0.5), Some(-1.0));
+        awg.waveform = AwgType::Ramp;
+        assert_eq!(awg.shape(0.0), Some(-1.0));
+        assert_eq!(awg.shape(0.5), Some(1.0));
+        assert_eq!(awg.shape(0.75), Some(0.0));
+        awg.waveform = AwgType::Trap;
+        assert_eq!(awg.shape(0.125), Some(0.0));
+        assert_eq!(awg.shape(0.3), Some(1.0));
+        assert_eq!(awg.shape(0.625), Some(0.0));
+        assert_eq!(awg.shape(0.9), Some(-1.0));
+        awg.waveform = AwgType::Arb2;
+        assert_eq!(awg.shape(0.5), None);
+    }
 
     #[test]
     fn time_scales() {
