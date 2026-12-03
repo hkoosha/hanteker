@@ -75,10 +75,10 @@ impl State {
             self.cursors_level[0], self.cursors_level[1]
         );
         // A path that is not text, or has a line break in it, is not kept.
-        if let Some(dir) = self.export_dir.as_ref().and_then(|dir| dir.to_str()) {
-            if !dir.contains('\n') {
-                text += &format!("export_dir={}\n", dir);
-            }
+        if let Some(dir) = self.export_dir.as_ref().and_then(|dir| dir.to_str())
+            && !dir.contains('\n')
+        {
+            text += &format!("export_dir={}\n", dir);
         }
         text
     }

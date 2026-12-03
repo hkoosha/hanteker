@@ -8,7 +8,7 @@ use eframe::egui::{self, ColorImage, Rect};
 
 use crate::analysis::Math;
 use crate::screen::Trace;
-use crate::settings::{probe_factor, scale_volts, time_scale_secs, Settings, H_DIVS};
+use crate::settings::{H_DIVS, Settings, probe_factor, scale_volts, time_scale_secs};
 
 /// The samples on the screen as CSV: the time from the trigger point in
 /// seconds, then the volts of each channel, then the math trace if there is
@@ -132,7 +132,7 @@ pub fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::{math, MathOp, Volts};
+    use crate::analysis::{MathOp, Volts, math};
     use crate::device::Capture;
     use crate::screen::decode;
     use hanteker_lib::device::cfg::{Scale, TimeScale};

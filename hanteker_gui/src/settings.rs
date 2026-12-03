@@ -10,7 +10,7 @@ use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
 use hanteker_lib::models::hantek2d42::{
-    AwgReadback, Hantek2D42, Hantek2D42Error, RawScopeSettings, AWG_MAX_LEVEL,
+    AWG_MAX_LEVEL, AwgReadback, Hantek2D42, Hantek2D42Error, RawScopeSettings,
 };
 
 pub const NUM_CHANNELS: usize = 2;

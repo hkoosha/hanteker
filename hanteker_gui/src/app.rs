@@ -1,25 +1,25 @@
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::{DmmReading, AWG_MAX_LEVEL};
+use hanteker_lib::models::hantek2d42::{AWG_MAX_LEVEL, DmmReading};
 
 use crate::analysis::{self, Math, MathOp, Volts};
 use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
 use crate::export::{self, Saved};
 use crate::measure;
 use crate::screen::{
-    self, Graph, GraphLine, Marker, ScreenInfo, Trace, Waveform, CHANNEL_COLORS, MATH_CHANNEL,
+    self, CHANNEL_COLORS, Graph, GraphLine, MATH_CHANNEL, Marker, ScreenInfo, Trace, Waveform,
 };
 use crate::settings::{
-    capture_secs, format_volts, format_wait, pretty_unit, probe_factor, samples_per_div,
-    scale_volts, time_scale_secs, AwgSettings, Settings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV,
-    V_DIVS,
+    AwgSettings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, Settings, V_DIVS, capture_secs,
+    format_volts, format_wait, pretty_unit, probe_factor, samples_per_div, scale_volts,
+    time_scale_secs,
 };
 use crate::state::State;
 
@@ -289,23 +289,21 @@ impl HantekerApp {
                 }
                 Event::Dmm(reading) => {
                     // Follow a change of mode made on the device.
-                    if let Some(mode) = reading.mode {
-                        if mode != self.dmm_mode
-                            && !self.dmm_mode_pending
-                            && self.dmm_mode_changed.elapsed() > DMM_MODE_SETTLE
-                        {
-                            self.dmm_mode = mode;
-                            self.dmm_stats = DmmStats::default();
-                        }
+                    if let Some(mode) = reading.mode
+                        && mode != self.dmm_mode
+                        && !self.dmm_mode_pending
+                        && self.dmm_mode_changed.elapsed() > DMM_MODE_SETTLE
+                    {
+                        self.dmm_mode = mode;
+                        self.dmm_stats = DmmStats::default();
                     }
                     // Right after a change of mode the readings are still
                     // those of the old one.
                     if reading.mode == Some(self.dmm_mode)
                         && self.dmm_mode_changed.elapsed() > DMM_MODE_SETTLE
+                        && let Some(value) = reading.value()
                     {
-                        if let Some(value) = reading.value() {
-                            self.dmm_stats.add(value);
-                        }
+                        self.dmm_stats.add(value);
                     }
                     self.dmm_reading = Some(reading);
                 }
@@ -410,13 +408,13 @@ impl HantekerApp {
             self.applied = Some(self.settings.clone());
         }
 
-        if self.settings.function == DeviceFunction::AWG {
-            if let Some(applied) = &self.awg_applied {
-                let actions = self.awg.diff(Some(applied));
-                if !actions.is_empty() {
-                    self.device.send(Command::Apply(actions));
-                    self.awg_applied = Some(self.awg.clone());
-                }
+        if self.settings.function == DeviceFunction::AWG
+            && let Some(applied) = &self.awg_applied
+        {
+            let actions = self.awg.diff(Some(applied));
+            if !actions.is_empty() {
+                self.device.send(Command::Apply(actions));
+                self.awg_applied = Some(self.awg.clone());
             }
         }
 
@@ -1102,11 +1100,7 @@ impl HantekerApp {
         if let Some(on) = output {
             self.awg_output = Some(on);
             self.device.send(Command::Apply(vec![Box::new(move |d| {
-                if on {
-                    d.awg_start()
-                } else {
-                    d.awg_stop()
-                }
+                if on { d.awg_start() } else { d.awg_stop() }
             })]));
         }
     }

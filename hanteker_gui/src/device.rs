@@ -1,8 +1,8 @@
 //! Worker thread owning the USB device, so that the UI never blocks on USB.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -198,7 +198,7 @@ impl DeviceHandle {
     /// Something to call from any thread when the program is to end and
     /// nothing else may get to it, as on a signal: it has the device left
     /// in order, and returns once that is done or has taken too long.
-    pub fn quitter(&self) -> impl Fn() + Send + 'static {
+    pub fn quitter(&self) -> impl Fn() + Send + 'static + use<> {
         let tx = self.tx.clone();
         let done = self.done.clone();
         move || {
@@ -407,10 +407,10 @@ impl Worker {
             Command::Sync => self.readback_pending = self.device.is_some(),
             Command::AutoSet => {
                 // The device does not answer for a quarter of a minute.
-                if let Some(device) = self.device.as_mut() {
-                    if let Err(error) = device.auto_set() {
-                        self.fail(error);
-                    }
+                if let Some(device) = self.device.as_mut()
+                    && let Err(error) = device.auto_set()
+                {
+                    self.fail(error);
                 }
                 self.emit(Event::AutoSetDone);
                 self.readback_pending = self.device.is_some();
@@ -535,10 +535,10 @@ impl Worker {
         };
         // The keys do nothing while locked, but their queue on the device is
         // small.
-        if self.locked {
-            if let Err(error) = device.read_keys() {
-                debug!("can not read the keys: {}", describe(&error));
-            }
+        if self.locked
+            && let Err(error) = device.read_keys()
+        {
+            debug!("can not read the keys: {}", describe(&error));
         }
         let function = device.read_device_function();
         let awg = match function {
@@ -587,10 +587,10 @@ impl Worker {
     fn disconnect(&mut self) {
         self.dmm = false;
         self.readback_pending = false;
-        if self.acquire.mode != AcquireMode::Stop {
-            if let Err(error) = self.end_acquiring() {
-                debug!("can not restore the scope: {}", describe(&error));
-            }
+        if self.acquire.mode != AcquireMode::Stop
+            && let Err(error) = self.end_acquiring()
+        {
+            debug!("can not restore the scope: {}", describe(&error));
         }
         self.acquire.mode = AcquireMode::Stop;
         if let Some(mut device) = self.device.take() {
