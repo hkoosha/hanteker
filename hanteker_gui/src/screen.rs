@@ -1,7 +1,7 @@
 //! The oscilloscope screen: decoding of captured data and painting.
 
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2, vec2,
 };
 
 use crate::device::Capture;

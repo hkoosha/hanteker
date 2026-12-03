@@ -1632,7 +1632,7 @@ impl Hantek2D42 {
             _ => {
                 return Err(Hantek2D42Error::UnexpectedReply {
                     failed_action: "reading generator settings",
-                })
+                });
             }
         };
         let frequency = u32::from_le_bytes(self.read_awg(AWG_FREQ)?);

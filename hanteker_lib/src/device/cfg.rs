@@ -33,7 +33,10 @@ impl Adjustment {
         if upper < lower {
             panic!(
                 "upper is less than or equal to lower, upper={} lower={}, upper_repr={}, lower_repr={}",
-                upper, lower, upper.to_bits(), upper.to_bits(),
+                upper,
+                lower,
+                upper.to_bits(),
+                upper.to_bits(),
             );
         }
 

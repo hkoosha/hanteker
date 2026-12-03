@@ -1,7 +1,7 @@
 //! What is computed from the captured traces: the math trace and the
 //! spectrum.
 
-use crate::screen::{Trace, MATH_CHANNEL};
+use crate::screen::{MATH_CHANNEL, Trace};
 
 /// What the math trace is made of the two channels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
