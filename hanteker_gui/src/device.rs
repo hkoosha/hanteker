@@ -364,8 +364,8 @@ impl Worker {
         Ok(())
     }
 
-    /// Leaves the scope the way it was before acquiring: running or stopped,
-    /// and unlocked.
+    /// Leaves the scope the way it was before acquiring, running or stopped,
+    /// or stopped in any case after a single capture, and unlocked.
     fn end_acquiring(&mut self) -> Result<(), Hantek2D42Error> {
         let Some(device) = self.device.as_mut() else {
             return Ok(());
@@ -572,6 +572,9 @@ impl Worker {
                 if self.acquire.mode == AcquireMode::Single {
                     self.acquire.mode = AcquireMode::Stop;
                     self.emit(Event::AcquireStopped);
+                    // A single capture is one to look at: the scope is not
+                    // to go on by itself, whatever it did before.
+                    self.was_running = false;
                     if let Err(error) = self.end_acquiring() {
                         self.fail(error);
                     }
