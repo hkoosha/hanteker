@@ -15,7 +15,7 @@ use crate::handler::{
 mod cli;
 mod handler;
 
-fn init_log(silent: usize, verbose: usize) {
+fn init_log(silent: u8, verbose: u8) {
     let filter = match (silent, verbose) {
         (1, _) => "WARN",
         (2, _) => "ERROR",

@@ -5,9 +5,9 @@ use std::fmt::{Display, Formatter};
 use std::time::Duration;
 
 #[cfg(feature = "cli")]
-use clap::ArgEnum;
+use clap::ValueEnum;
 use strum::IntoEnumIterator;
-use strum_macros::{Display, EnumIter, EnumString, EnumVariantNames};
+use strum_macros::{Display, EnumIter, EnumString, VariantNames};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adjustment {
@@ -61,8 +61,8 @@ impl Adjustment {
     }
 }
 
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum DeviceFunction {
     Scope,
     AWG,
@@ -89,8 +89,8 @@ impl DeviceFunction {
     }
 }
 
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum RunningStatus {
     Start,
     Stop,
@@ -124,8 +124,8 @@ impl RunningStatus {
     }
 }
 
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum Coupling {
     AC,
     DC,
@@ -152,8 +152,8 @@ impl Coupling {
     }
 }
 
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum Probe {
     X1,
     X10,
@@ -182,8 +182,8 @@ impl Probe {
 }
 
 #[allow(non_camel_case_types)]
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum Scale {
     mv10,
     mv20,
@@ -239,8 +239,8 @@ impl Scale {
 }
 
 #[allow(non_camel_case_types)]
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum TimeScale {
     ns5,
     ns10,
@@ -299,8 +299,8 @@ impl TimeScale {
 }
 
 #[allow(non_camel_case_types)]
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum TriggerSlope {
     Rising,
     Falling,
@@ -328,8 +328,8 @@ impl TriggerSlope {
 }
 
 #[allow(non_camel_case_types)]
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum TriggerMode {
     Auto,
     Normal,
@@ -357,8 +357,8 @@ impl TriggerMode {
 }
 
 #[allow(non_camel_case_types)]
-#[derive(Display, Debug, Clone, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum AwgType {
     Square,
     Ramp,
@@ -402,8 +402,8 @@ impl AwgType {
 }
 
 /// What the multimeter measures. The order is the numbering of the device.
-#[derive(Display, Debug, Clone, Copy, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
-#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[derive(Display, Debug, Clone, Copy, EnumString, EnumIter, VariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum DmmMode {
     AcA,
     DcA,

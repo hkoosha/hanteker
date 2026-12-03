@@ -9,7 +9,7 @@ readme = "README.md"
 
 [dependencies]
 log = "0.4"
-pretty_env_logger = "0.4"
+pretty_env_logger = "0.6"
 
 eframe = "0.38"
 rusb = "0.9"

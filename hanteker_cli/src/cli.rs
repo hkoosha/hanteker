@@ -1,30 +1,36 @@
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::builder::{PossibleValuesParser, TypedValueParser};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
 
+/// The number of a channel, one of those there are.
+fn channel_number() -> impl TypedValueParser<Value = usize> {
+    PossibleValuesParser::new(["1", "2"]).map(|number| number.parse::<usize>().unwrap())
+}
+
 /// A cli tool to interface with Hantek oscilloscope
 #[derive(Parser, Debug)]
-#[clap(author, version, about, long_about = None, trailing_var_arg = true)]
+#[command(author, version, about, long_about = None)]
 pub(crate) struct Cli {
-    #[clap(subcommand)]
+    #[command(subcommand)]
     pub(crate) sub_commands: Commands,
 
     /// USB timeout in milliseconds
-    #[clap(long, default_value_t = 1000)]
+    #[arg(long, default_value_t = 1000)]
     pub(crate) timeout: u64,
 
     /// Specify multiple time to increase log level from info
-    #[clap(short, long, parse(from_occurrences))]
-    pub(crate) verbose: usize,
+    #[arg(short, long, action = ArgAction::Count)]
+    pub(crate) verbose: u8,
 
     /// Specify multiple times to decrease log level from info, takes precedence over --verbose
-    #[clap(short, long, parse(from_occurrences))]
-    pub(crate) silent: usize,
+    #[arg(short, long, action = ArgAction::Count)]
+    pub(crate) silent: u8,
 
-    #[clap(long)]
+    #[arg(long)]
     /// Suppress warnings about UI quirks
     pub(crate) no_quirks: bool,
 }
@@ -55,89 +61,89 @@ pub(crate) enum Commands {
 
 #[derive(Args, Debug)]
 pub(crate) struct DeviceCli {
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) start: bool,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) stop: bool,
 
-    #[clap(short, long, arg_enum)]
+    #[arg(short, long, value_enum)]
     pub(crate) mode: Option<DeviceFunction>,
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct ScopeCli {
     /// Set device to scope mode before running any other command
-    #[clap(short, long)]
+    #[arg(short, long)]
     pub(crate) force_mode: bool,
 
-    #[clap(long, arg_enum)]
+    #[arg(long, value_enum)]
     pub(crate) time_scale: Option<TimeScale>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) time_offset: Option<f32>,
 
-    #[clap(long, value_name = "CHANNEL")]
+    #[arg(long, value_name = "CHANNEL")]
     pub(crate) trigger_source: Option<usize>,
 
-    #[clap(long, arg_enum)]
+    #[arg(long, value_enum)]
     pub(crate) trigger_slope: Option<TriggerSlope>,
 
-    #[clap(long, arg_enum)]
+    #[arg(long, value_enum)]
     pub(crate) trigger_mode: Option<TriggerMode>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) trigger_level: Option<f32>,
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct ChannelCli {
     /// Set device to scope mode before running any other command
-    #[clap(short, long)]
+    #[arg(short, long)]
     pub(crate) force_mode: bool,
 
-    #[clap(short, long, possible_values = ["1", "2"])]
+    #[arg(short, long, value_parser = channel_number())]
     pub(crate) channel: usize,
 
-    #[clap(long, group = "channel-status")]
+    #[arg(long, group = "channel-status")]
     pub(crate) enable: bool,
 
-    #[clap(long, group = "channel-status")]
+    #[arg(long, group = "channel-status")]
     pub(crate) disable: bool,
 
-    #[clap(long, arg_enum)]
+    #[arg(long, value_enum)]
     pub(crate) coupling: Option<Coupling>,
 
-    #[clap(long, arg_enum)]
+    #[arg(long, value_enum)]
     pub(crate) probe: Option<Probe>,
 
-    #[clap(long, arg_enum)]
+    #[arg(long, value_enum)]
     pub(crate) scale: Option<Scale>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) offset: Option<f32>,
 
-    #[clap(long, group = "bandwidth-limit-status")]
+    #[arg(long, group = "bandwidth-limit-status")]
     pub(crate) enable_bandwidth_limit: bool,
 
-    #[clap(long, group = "bandwidth-limit-status")]
+    #[arg(long, group = "bandwidth-limit-status")]
     pub(crate) disable_bandwidth_limit: bool,
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct CaptureCli {
     /// Set device to scope mode before running any other command
-    #[clap(short, long)]
+    #[arg(short, long)]
     pub(crate) force_mode: bool,
 
-    #[clap(short, long, possible_values = ["1", "2"])]
+    #[arg(short, long, value_parser = channel_number())]
     pub(crate) channel: Vec<usize>,
 
-    #[clap(long, default_value_t = 1000)]
+    #[arg(long, default_value_t = 1000)]
     pub(crate) capture_chunk: usize,
 
     /// Defaults to infinity
-    #[clap(short, long)]
+    #[arg(short, long)]
     pub(crate) num_captures: Option<usize>,
 }
 
@@ -146,54 +152,54 @@ pub(crate) struct PrintCli {}
 
 #[derive(Args, Debug)]
 pub(crate) struct ShellCli {
-    #[clap(short, long)]
+    #[arg(short, long)]
     pub(crate) name_override: Option<String>,
 
-    #[clap(short, long, arg_enum)]
+    #[arg(short, long, value_enum)]
     pub(crate) shell: Shell,
 }
 
 #[derive(Args, Debug)]
 pub(crate) struct AwgCli {
     /// Set device to AWG mode before running any other command
-    #[clap(short, long)]
+    #[arg(short, long)]
     pub(crate) force_mode: bool,
 
-    #[clap(short, long, arg_enum)]
+    #[arg(short, long, value_enum)]
     pub(crate) r#type: Option<AwgType>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) frequency: Option<f32>,
 
-    #[clap(short, long)]
+    #[arg(short, long)]
     pub(crate) amplitude: Option<f32>,
 
-    #[clap(short, long)]
+    #[arg(short, long)]
     pub(crate) offset: Option<f32>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) duty_square: Option<f32>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) duty_ramp: Option<f32>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) duty_trap_rise: Option<f32>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) duty_trap_high: Option<f32>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) duty_trap_low: Option<f32>,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) stop: bool,
 
-    #[clap(long)]
+    #[arg(long)]
     pub(crate) start: bool,
 }
 
-pub(crate) fn cli_command() -> clap::Command<'static> {
+pub(crate) fn cli_command() -> clap::Command {
     Cli::command()
 }
 
