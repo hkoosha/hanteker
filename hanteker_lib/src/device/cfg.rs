@@ -404,6 +404,44 @@ impl AwgType {
     }
 }
 
+/// What the multimeter measures. The order is the numbering of the device.
+#[derive(Display, Debug, Clone, Copy, EnumString, EnumIter, EnumVariantNames, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(ArgEnum))]
+#[cfg_attr(feature = "gui", derive(Data))]
+pub enum DmmMode {
+    AcA,
+    DcA,
+    AcMa,
+    DcMa,
+    DcMv,
+    DcV,
+    AcV,
+    Capacitance,
+    Resistance,
+    Continuity,
+    Diode,
+}
+
+impl DmmMode {
+    pub fn my_iter() -> impl Iterator<Item = DmmMode> {
+        Self::iter()
+    }
+
+    pub fn my_options() -> Vec<(String, Self)> {
+        Self::my_iter()
+            .map(|it| {
+                let as_string = it.my_to_string().to_string();
+                (as_string, it)
+            })
+            .collect()
+    }
+
+    // Because CLion doesn't like the Display implemented by strum.
+    pub fn my_to_string(&self) -> impl std::fmt::Display + '_ {
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "gui", derive(Data))]
 pub struct TrapDuty {

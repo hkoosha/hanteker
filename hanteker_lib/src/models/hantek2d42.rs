@@ -1,11 +1,12 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use log::debug;
 use rusb::Context;
 use thiserror::Error;
 
 use crate::device::cfg::{
-    Adjustment, AwgType, Coupling, DeviceFunction, HantekConfig, Probe, RunningStatus, Scale,
-    TimeScale, TrapDuty, TriggerMode, TriggerSlope,
+    Adjustment, AwgType, Coupling, DeviceFunction, DmmMode, HantekConfig, Probe, RunningStatus,
+    Scale, TimeScale, TrapDuty, TriggerMode, TriggerSlope,
 };
 use crate::device::cmd::{HantekCommandBuilder, RawCommand};
 use crate::device::usb::{HantekUsbDevice, HantekUsbError};
@@ -17,6 +18,20 @@ const NUM_CHANNELS: usize = 2;
 
 const WRITE_ENDPOINT: u8 = 2;
 const READ_ENDPOINT: u8 = 0x80 | 1;
+
+/// Size of the packets capture data comes in.
+const CAPTURE_PACKET: usize = 64;
+/// Sent instead of data when there is nothing captured yet.
+const CAPTURE_NOT_READY: [u8; 12] = [0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff];
+const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(20);
+const USB_RESET_DELAY: Duration = Duration::from_millis(500);
+/// How long to wait for the device to say something while resynchronising.
+const RESYNC_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// First byte of replies to read commands.
+const REPLY_MARKER: u8 = 0x55;
+const SETTINGS_REPLY_LEN: usize = 25;
+const DMM_REPLY_LEN: usize = 14;
 
 #[derive(Error, Debug)]
 pub enum Hantek2D42Error {
@@ -34,6 +49,43 @@ pub enum Hantek2D42Error {
 
     #[error("missing or bad trigger level adjustment")]
     TriggerLevelAdjustmentError,
+
+    #[error("device has no captured data to send yet")]
+    CaptureNotReady,
+
+    #[error("unexpected reply from device while {failed_action}")]
+    UnexpectedReply { failed_action: &'static str },
+}
+
+/// Scope settings as reported by the device, in device units.
+///
+/// Enumerated values use the same numbering as the corresponding commands,
+/// which is also the order of the variants of the enums in
+/// [`crate::device::cfg`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawChannelSettings {
+    pub enabled: bool,
+    pub coupling: u8,
+    pub probe: u8,
+    pub bandwidth_limit: bool,
+    pub scale: u8,
+    /// 0 to 200, 100 is the middle of the screen, 25 units per division.
+    pub offset: u8,
+}
+
+/// See [`RawChannelSettings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawScopeSettings {
+    pub channels: [RawChannelSettings; NUM_CHANNELS],
+    pub running: bool,
+    pub time_scale: u8,
+    /// Only the low byte of the time offset is reported by the device.
+    pub time_offset: u8,
+    /// 0 for channel 1.
+    pub trigger_source: u8,
+    pub trigger_slope: u8,
+    pub trigger_mode: u8,
+    pub trigger_level: u8,
 }
 
 impl Hantek2D42Error {
@@ -43,14 +95,158 @@ impl Hantek2D42Error {
     }
 }
 
+/// One position of the multimeter display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmmDigit {
+    Digit(u8),
+    /// The `L` of the overload indication, `0L`.
+    Overload,
+    Blank,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmmPrefix {
+    Nano,
+    Micro,
+    Milli,
+    None,
+    Kilo,
+    Mega,
+}
+
+impl DmmPrefix {
+    pub fn factor(&self) -> f64 {
+        match self {
+            Self::Nano => 1e-9,
+            Self::Micro => 1e-6,
+            Self::Milli => 1e-3,
+            Self::None => 1.0,
+            Self::Kilo => 1e3,
+            Self::Mega => 1e6,
+        }
+    }
+
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            Self::Nano => "n",
+            Self::Micro => "µ",
+            Self::Milli => "m",
+            Self::None => "",
+            Self::Kilo => "k",
+            Self::Mega => "M",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmmUnit {
+    Ampere,
+    Volt,
+    Ohm,
+    Farad,
+    None,
+}
+
+impl DmmUnit {
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            Self::Ampere => "A",
+            Self::Volt => "V",
+            Self::Ohm => "Ω",
+            Self::Farad => "F",
+            Self::None => "",
+        }
+    }
+}
+
+/// What the multimeter shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmmReading {
+    /// `None` if the device reports a mode this library does not know.
+    pub mode: Option<DmmMode>,
+    /// `Some(true)` for AC, `Some(false)` for DC.
+    pub ac: Option<bool>,
+    pub negative: bool,
+    /// Number of digits after the decimal point.
+    pub decimals: u8,
+    pub digits: [DmmDigit; 4],
+    pub prefix: DmmPrefix,
+    pub unit: DmmUnit,
+}
+
+impl DmmReading {
+    pub fn is_overload(&self) -> bool {
+        self.digits.contains(&DmmDigit::Overload)
+    }
+
+    /// The reading in the base unit (volts, amperes, ohms or farads), or
+    /// `None` on overload and when the display is blank.
+    pub fn value(&self) -> Option<f64> {
+        if self.is_overload() || self.digits.iter().all(|d| *d == DmmDigit::Blank) {
+            return None;
+        }
+        let number = self.digits.iter().fold(0u32, |acc, digit| {
+            acc * 10
+                + match digit {
+                    DmmDigit::Digit(d) => *d as u32,
+                    _ => 0,
+                }
+        });
+        let value = number as f64 / 10f64.powi(self.decimals as i32) * self.prefix.factor();
+        Some(if self.negative { -value } else { value })
+    }
+
+    /// The digits as displayed, with sign and decimal point: `-12.34`, `0L.`.
+    pub fn digits_string(&self) -> String {
+        let mut out = String::new();
+        if self.negative {
+            out.push('-');
+        }
+        for (idx, digit) in self.digits.iter().enumerate() {
+            if self.decimals > 0 && idx == self.digits.len() - self.decimals as usize {
+                out.push('.');
+            }
+            match digit {
+                DmmDigit::Digit(d) => out.push((b'0' + d) as char),
+                DmmDigit::Overload => out.push('L'),
+                DmmDigit::Blank => {}
+            }
+        }
+        out
+    }
+
+    /// Prefix and unit: `mV`, `kΩ`.
+    pub fn unit_string(&self) -> String {
+        format!("{}{}", self.prefix.symbol(), self.unit.symbol())
+    }
+}
+
+impl std::fmt::Display for DmmReading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.digits_string(), self.unit_string())?;
+        match self.ac {
+            Some(true) => write!(f, " AC"),
+            Some(false) => write!(f, " DC"),
+            None => Ok(()),
+        }
+    }
+}
+
 pub struct Hantek2D42 {
     pub usb: HantekUsbDevice,
     config: HantekConfig,
+    /// Whether the device's position in the capture data is known to be at
+    /// the start, see [`Hantek2D42::reset_capture_state`].
+    capture_synced: bool,
 }
 
 impl Hantek2D42 {
     pub fn new(usb: HantekUsbDevice, config: HantekConfig) -> Self {
-        Self { usb, config }
+        Self {
+            usb,
+            config,
+            capture_synced: false,
+        }
     }
 
     pub fn open(context: &Context, timeout: Duration) -> Result<Self, Hantek2D42Error> {
@@ -399,6 +595,13 @@ impl Hantek2D42 {
             })
     }
 
+    /// Captures `num_samples` samples for each of `channels`.
+    ///
+    /// The device sends the samples of whatever channels are enabled on it:
+    /// interleaved (channel 1 first) if both are, so `channels` should be the
+    /// enabled channels. The samples are taken from around the trigger point.
+    ///
+    /// Waits for the device to have data, for as long as the USB timeout.
     pub fn capture(
         &mut self,
         channels: &[usize],
@@ -422,39 +625,189 @@ impl Hantek2D42 {
             panic!("no channel selected for capture");
         }
 
-        let cmd: RawCommand = Self::cmd(FUNC_SCOPE_CAPTURE)
+        let deadline = Instant::now() + self.config.timeout.unwrap_or(Duration::from_secs(1));
+        loop {
+            match self.try_capture(num_samples * num_channels)? {
+                Some(data) => return Ok(data),
+                None if Instant::now() < deadline => std::thread::sleep(CAPTURE_RETRY_DELAY),
+                None => return Err(Hantek2D42Error::CaptureNotReady),
+            }
+        }
+    }
+
+    /// Reads `total` bytes of sample data, or `None` if the device has
+    /// nothing captured yet (for example while it waits for a trigger).
+    ///
+    /// The device hands out the data in packets of 64 bytes, one per request,
+    /// and keeps track of the position itself.
+    pub fn try_capture(&mut self, total: usize) -> Result<Option<Vec<u8>>, Hantek2D42Error> {
+        assert!(
+            (1..=u16::MAX as usize).contains(&total),
+            "bad capture size: {}",
+            total
+        );
+
+        if !self.capture_synced {
+            self.reset_capture_state()?;
+        }
+
+        // The device adds the two values up.
+        let cmd: RawCommand = Self::cmd(FUNC_SCOPE_READ)
             .set_cmd(SCOPE_START_RECV)
-            .set_val_u16(
-                ((num_samples * num_channels) / 2) as u16,
-                ((num_samples * num_channels) / 2) as u16,
-            )
+            .set_val_u16((total / 2) as u16, (total - total / 2) as u16)
             .into();
 
-        let mut buffer = vec![0; (num_samples * num_channels) as usize];
-        let mut count = 0;
-        while count < (num_samples as usize) {
-            let length = if (num_samples * num_channels) - count < 64 {
-                num_samples - count
-            } else {
-                64
-            };
+        // From here on, until all of the data is read, the device's position
+        // is somewhere in the middle of it.
+        self.capture_synced = false;
+
+        let mut buffer = Vec::with_capacity(total);
+        let mut packet = [0u8; CAPTURE_PACKET];
+        while buffer.len() < total {
             self.usb.write(WRITE_ENDPOINT, &cmd).map_err(|error| {
                 Hantek2D42Error::HantekUsbError {
                     error,
                     failed_action: "capture write command",
                 }
             })?;
-            let buf = &mut buffer[count..(count + length)];
-            let actual_len = self.usb.read(READ_ENDPOINT, buf).map_err(|error| {
+            let len = self.usb.read(READ_ENDPOINT, &mut packet).map_err(|error| {
                 Hantek2D42Error::HantekUsbError {
                     error,
                     failed_action: "capture read",
                 }
             })?;
-            count += actual_len;
+
+            if buffer.is_empty() && packet[..len] == CAPTURE_NOT_READY {
+                // The device stays at the start in this case.
+                self.capture_synced = true;
+                return Ok(None);
+            }
+            if len == 0 || len > total - buffer.len() {
+                return Err(Hantek2D42Error::UnexpectedReply {
+                    failed_action: "capture read",
+                });
+            }
+            buffer.extend_from_slice(&packet[..len]);
         }
 
-        Ok(buffer)
+        self.capture_synced = true;
+        Ok(Some(buffer))
+    }
+
+    /// Makes the device forget about a capture that was not read to its end,
+    /// by this or by an earlier program.
+    ///
+    /// The device keeps its position in the capture data across requests, and
+    /// nothing reports it. A request for zero bytes always resets it, but
+    /// depending on the position the device may answer that with an oversized
+    /// packet, which fails the transfer and takes a USB reset to recover from.
+    pub fn reset_capture_state(&mut self) -> Result<(), Hantek2D42Error> {
+        let cmd: RawCommand = Self::cmd(FUNC_SCOPE_READ)
+            .set_cmd(SCOPE_START_RECV)
+            .set_val_u16(0, 0)
+            .into();
+
+        // The second round checks that the device is fine after a USB reset.
+        let mut last_error = rusb::Error::Other;
+        for _ in 0..2 {
+            let result = self
+                .usb
+                .handle
+                .write_bulk(WRITE_ENDPOINT, &cmd, RESYNC_TIMEOUT)
+                .and_then(|_| self.drain());
+            match result {
+                Ok(()) => {
+                    self.capture_synced = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    debug!("resetting usb device after: {}", error);
+                    last_error = error;
+                    self.usb
+                        .handle
+                        .reset()
+                        .map_err(|error| Hantek2D42Error::HantekUsbError {
+                            error: HantekUsbError::ReadError { error },
+                            failed_action: "usb reset",
+                        })?;
+                    std::thread::sleep(USB_RESET_DELAY);
+                    let _ = self.drain();
+                }
+            }
+        }
+
+        Err(Hantek2D42Error::HantekUsbError {
+            error: HantekUsbError::ReadError { error: last_error },
+            failed_action: "capture reset",
+        })
+    }
+
+    /// Reads and drops whatever the device has to send, until it is quiet.
+    fn drain(&mut self) -> Result<(), rusb::Error> {
+        let mut packet = [0u8; CAPTURE_PACKET];
+        loop {
+            match self
+                .usb
+                .handle
+                .read_bulk(READ_ENDPOINT, &mut packet, RESYNC_TIMEOUT)
+            {
+                Ok(_) => {}
+                Err(rusb::Error::Timeout) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Reads the scope settings back from the device.
+    pub fn read_scope_settings(&mut self) -> Result<RawScopeSettings, Hantek2D42Error> {
+        const FAILED_ACTION: &str = "reading scope settings";
+
+        let cmd: RawCommand = Self::cmd(FUNC_SCOPE_READ)
+            .set_cmd(SCOPE_READ_SETTINGS)
+            .set_val0(0)
+            .into();
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
+            Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            }
+        })?;
+        if len != SETTINGS_REPLY_LEN
+            || reply[0] != REPLY_MARKER
+            || reply[1] as usize != SETTINGS_REPLY_LEN
+            || reply[3] != SCOPE_READ_SETTINGS
+        {
+            return Err(Hantek2D42Error::UnexpectedReply {
+                failed_action: FAILED_ACTION,
+            });
+        }
+
+        let channel = |at: usize| RawChannelSettings {
+            enabled: reply[at] != 0,
+            coupling: reply[at + 1],
+            probe: reply[at + 2],
+            bandwidth_limit: reply[at + 3] != 0,
+            scale: reply[at + 4],
+            offset: reply[at + 5],
+        };
+        Ok(RawScopeSettings {
+            channels: [channel(4), channel(10)],
+            running: reply[16] != 0,
+            time_scale: reply[18],
+            time_offset: reply[19],
+            trigger_source: reply[20],
+            trigger_slope: reply[21],
+            trigger_mode: reply[22],
+            trigger_level: reply[24],
+        })
     }
 
     /// ================================================================== SCOPE
@@ -678,6 +1031,93 @@ impl Hantek2D42 {
                 failed_action: "setting trigger level",
             })
             .map(|_| self.config.trigger_level = Some(trigger_level as f32))
+    }
+
+    /// ==================================================================== DMM
+
+    /// Selects what the multimeter measures. The device has to be switched to
+    /// the multimeter with [`Hantek2D42::set_device_function`] for it to
+    /// measure anything.
+    pub fn set_dmm_mode(&mut self, mode: DmmMode) -> Result<(), Hantek2D42Error> {
+        let cmd: RawCommand = Self::cmd(FUNC_DMM_SETTING)
+            .set_cmd(mode as u8)
+            .set_val0(0)
+            .into();
+
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map(|_| ())
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: "setting multimeter mode",
+            })
+    }
+
+    /// Reads what the multimeter shows.
+    pub fn read_dmm(&mut self) -> Result<DmmReading, Hantek2D42Error> {
+        const FAILED_ACTION: &str = "reading multimeter";
+
+        let cmd: RawCommand = Self::cmd(FUNC_DMM_READ).set_cmd(0).set_val0(0).into();
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
+            Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            }
+        })?;
+        if len != DMM_REPLY_LEN
+            || reply[0] != REPLY_MARKER
+            || reply[1] as usize != DMM_REPLY_LEN - 3
+            || reply[DMM_REPLY_LEN - 1] != REPLY_MARKER
+        {
+            return Err(Hantek2D42Error::UnexpectedReply {
+                failed_action: FAILED_ACTION,
+            });
+        }
+
+        let digit = |raw: u8| match raw {
+            0..=9 => DmmDigit::Digit(raw),
+            b'L' => DmmDigit::Overload,
+            _ => DmmDigit::Blank,
+        };
+        Ok(DmmReading {
+            mode: DmmMode::my_iter().nth(reply[3] as usize),
+            ac: match reply[4] {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            },
+            negative: reply[5] != 0,
+            decimals: reply[6].min(3),
+            digits: [
+                digit(reply[7]),
+                digit(reply[8]),
+                digit(reply[9]),
+                digit(reply[10]),
+            ],
+            prefix: match reply[11] {
+                0 => DmmPrefix::Nano,
+                1 => DmmPrefix::Micro,
+                2 => DmmPrefix::Milli,
+                3 => DmmPrefix::Kilo,
+                4 => DmmPrefix::Mega,
+                _ => DmmPrefix::None,
+            },
+            unit: match reply[12] {
+                0 => DmmUnit::Ampere,
+                1 => DmmUnit::Volt,
+                2 => DmmUnit::Ohm,
+                3 => DmmUnit::Farad,
+                _ => DmmUnit::None,
+            },
+        })
     }
 
     ///=================================================================== AWG
