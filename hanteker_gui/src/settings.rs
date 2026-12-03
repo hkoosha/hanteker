@@ -123,9 +123,12 @@ impl Settings {
         }
         // The device reports only the low byte of the time offset, which
         // goes up to 300. If that fits what is known here, keep it.
-        let known = div_to_units(self.time_offset_div, H_DIVS / 2.0) as u32;
-        if (known & 0xff) as u8 != raw.time_offset {
-            self.time_offset_div = units_to_div(raw.time_offset, H_DIVS / 2.0);
+        // The device can have its trigger point beyond the edges of the
+        // screen, the controls here can not.
+        let limit = (H_DIVS * UNITS_PER_DIV) as i16;
+        let reported = raw.time_offset.clamp(0, limit) as f32;
+        if div_to_units(self.time_offset_div, H_DIVS / 2.0) != reported {
+            self.time_offset_div = reported / UNITS_PER_DIV - H_DIVS / 2.0;
         }
         if (raw.trigger_source as usize) < NUM_CHANNELS {
             self.trigger_source = raw.trigger_source as usize + 1;
