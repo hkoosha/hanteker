@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
@@ -7,6 +10,7 @@ use hanteker_lib::device::cfg::{
 use hanteker_lib::models::hantek2d42::{DmmReading, AWG_MAX_LEVEL};
 
 use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
+use crate::export::{self, Saved};
 use crate::measure;
 use crate::screen::{self, Marker, ScreenInfo, Trace, Waveform, CHANNEL_COLORS};
 use crate::settings::{
@@ -78,6 +82,23 @@ pub struct HantekerApp {
 
     traces: Vec<Trace>,
     error: Option<String>,
+    /// What went well, for the status bar.
+    notice: Option<String>,
+
+    /// Where the scope screen was in the last frame, to cut it out of a
+    /// picture of the window.
+    screen_rect: Option<egui::Rect>,
+    /// Pictures of the window that were asked for arrive here.
+    shots: (
+        Sender<Arc<egui::ColorImage>>,
+        Receiver<Arc<egui::ColorImage>>,
+    ),
+    /// How saving a file ended arrives here.
+    saves: (Sender<Saved>, Receiver<Saved>),
+    /// The user is being asked where to save a file.
+    saving: bool,
+    /// Where the last file was saved: the next is offered to go there, too.
+    export_dir: Option<PathBuf>,
 
     /// Cursors on the scope screen, in divisions from its centre. They are
     /// of this program alone, the device knows nothing of them.
@@ -130,6 +151,12 @@ impl HantekerApp {
             cursors_level: [-1.0, 1.0],
             smooth: true,
             error: None,
+            notice: None,
+            screen_rect: None,
+            shots: channel(),
+            saves: channel(),
+            saving: false,
+            export_dir: None,
             dmm_mode: DmmMode::DcV,
             dmm_mode_pending: false,
             sent_dmm_read: None,
@@ -449,6 +476,39 @@ impl HantekerApp {
                 ui.label("The device is finding its settings…");
             }
 
+            if scope {
+                ui.separator();
+                ui.add_enabled_ui(!self.traces.is_empty() && !self.saving, |ui| {
+                    if ui
+                        .button("CSV")
+                        .on_hover_text(
+                            "Saves the samples on the screen: the time from the trigger \
+                             point and the volts of each channel.",
+                        )
+                        .clicked()
+                    {
+                        let text = export::csv(&self.traces, &self.settings);
+                        self.save(ui.ctx(), text.into_bytes(), "csv");
+                    }
+                    if ui
+                        .button("PNG")
+                        .on_hover_text("Saves a picture of the screen.")
+                        .clicked()
+                    {
+                        // The picture is taken of the next frame. Where it
+                        // goes is asked once it is there, so it shows the
+                        // moment of the click.
+                        self.saving = true;
+                        let shots = self.shots.0.clone();
+                        let ctx = ui.ctx().clone();
+                        ui.ctx().request_screenshot(move |shot| {
+                            let _ = shots.send(shot);
+                            ctx.request_repaint();
+                        });
+                    }
+                });
+            }
+
             if self.mode == AcquireMode::Run {
                 ui.separator();
                 ui.label(format!("{:.1} captures/s", self.rate));
@@ -457,20 +517,63 @@ impl HantekerApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| match &self.error {
-            Some(message) => {
+        ui.horizontal(|ui| match (&self.error, &self.notice) {
+            (Some(message), _) => {
                 ui.colored_label(ERROR_COLOR, format!("Error: {}", message));
                 if ui.small_button("Dismiss").clicked() {
                     self.error = None;
                 }
             }
-            None => {
+            (None, Some(notice)) => {
+                ui.label(notice);
+            }
+            (None, None) => {
                 ui.weak(match self.link {
                     Link::Connected(_) => "Ready",
                     _ => "Connect a Hantek 2xx2 handheld oscilloscope over USB and press Connect",
                 });
             }
         });
+    }
+
+    /// Asks the user where to save `contents` and saves them there.
+    fn save(&mut self, ctx: &egui::Context, contents: Vec<u8>, extension: &'static str) {
+        self.saving = true;
+        self.notice = None;
+        export::save(
+            contents,
+            extension,
+            self.export_dir.clone(),
+            self.saves.0.clone(),
+            ctx.clone(),
+        );
+    }
+
+    /// Takes what the export was waiting for: a picture of the window to
+    /// save, or word of a file being saved.
+    fn handle_export(&mut self, ctx: &egui::Context) {
+        while let Ok(shot) = self.shots.1.try_recv() {
+            self.saving = false;
+            let png = match self.screen_rect {
+                Some(rect) => export::png(&shot, rect, ctx.pixels_per_point()),
+                None => Err("the screen is not shown".to_owned()),
+            };
+            match png {
+                Ok(file) => self.save(ctx, file, "png"),
+                Err(message) => self.error = Some(format!("no picture: {message}")),
+            }
+        }
+        while let Ok(saved) = self.saves.1.try_recv() {
+            self.saving = false;
+            match saved {
+                Ok(Some(path)) => {
+                    self.notice = Some(format!("Saved {}", path.display()));
+                    self.export_dir = path.parent().map(PathBuf::from);
+                }
+                Ok(None) => {}
+                Err(message) => self.error = Some(format!("not saved: {message}")),
+            }
+        }
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -873,6 +976,7 @@ impl HantekerApp {
         let mut size = ui.available_size();
         size.y = (size.y - readout_height).max(100.0);
 
+        self.screen_rect = Some(egui::Rect::from_min_size(ui.cursor().min, size));
         let action = screen::show(
             ui,
             size,
@@ -1112,6 +1216,7 @@ impl HantekerApp {
 impl eframe::App for HantekerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_events();
+        self.handle_export(ui.ctx());
         self.sync_on_attention(ui.ctx());
 
         egui::Panel::top("toolbar").show(ui, |ui| {
