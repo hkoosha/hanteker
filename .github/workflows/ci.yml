@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Format
+        run: cargo fmt --all --check
+
+  check:
+    name: Clippy, tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libusb-1.0-0-dev libudev-dev
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+      # As for the build below: libusb of the system on Linux only.
+      - name: Clippy
+        run: |
+          if [ "$RUNNER_OS" != Linux ]; then
+            vendored='LIBUSB_1.0_NO_PKG_CONFIG=1'
+          fi
+          env $vendored cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: |
+          if [ "$RUNNER_OS" != Linux ]; then
+            vendored='LIBUSB_1.0_NO_PKG_CONFIG=1'
+          fi
+          env $vendored cargo test --workspace
+
+  msrv:
+    name: Oldest Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libusb-1.0-0-dev libudev-dev
+      # The rust-version of the manifests.
+      - name: Install Rust
+        run: rustup toolchain install 1.96 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo +1.96 build --workspace --all-targets
+
+  firmware:
+    name: Firmware patch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi
+      # Hantek's image is not here: this compiles and links the patch only.
+      - name: Compile
+        run: python3 firmware/patch.py -o build
+
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # An older Ubuntu, for the binary to run with an older glibc too.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          # Cross-compiled on the ARM runner.
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libusb-1.0-0-dev libudev-dev
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      # On Linux libusb is the one of the system. Elsewhere there is none to
+      # rely on, so libusb1-sys is kept from finding one and builds its own
+      # into the binary.
+      - name: Build
+        run: |
+          # The name has a dot in it: only env can set it.
+          if [ "$RUNNER_OS" != Linux ]; then
+            vendored='LIBUSB_1.0_NO_PKG_CONFIG=1'
+          fi
+          env $vendored cargo build --release --workspace --target ${{ matrix.target }}
+      # Artifacts do not keep the executable bit, a tarball does.
+      - name: Package
+        run: |
+          mkdir dist
+          cd target/${{ matrix.target }}/release
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp hanteker_gui.exe hanteker_cli.exe "$GITHUB_WORKSPACE/dist/"
+          else
+            tar czf "$GITHUB_WORKSPACE/dist/hanteker-${{ matrix.name }}.tar.gz" hanteker_gui hanteker_cli
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hanteker-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
