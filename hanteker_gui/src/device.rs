@@ -1,6 +1,8 @@
 //! Worker thread owning the USB device, so that the UI never blocks on USB.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -96,6 +98,8 @@ pub struct Acquire {
 }
 
 pub enum Command {
+    /// Leave the device in order and end.
+    Quit,
     Connect,
     Disconnect,
     Apply(Vec<Action>),
@@ -142,42 +146,67 @@ pub enum Event {
 }
 
 pub struct DeviceHandle {
-    tx: Option<Sender<Command>>,
+    tx: Sender<Command>,
     rx: Receiver<Event>,
     thread: Option<thread::JoinHandle<()>>,
+    /// The thread has left the device in order and ended.
+    done: Arc<AtomicBool>,
 }
 
 impl Drop for DeviceHandle {
     /// Waits until the device is left in order: out of remote control, the
     /// scope running or stopped as it was.
     fn drop(&mut self) {
-        // Ends the thread.
-        self.tx = None;
+        let _ = self.tx.send(Command::Quit);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
+/// How long [`DeviceHandle::quitter`] waits for the device to be left in
+/// order. Longer than anything but the device finding its settings.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(3);
+
 impl DeviceHandle {
     pub fn spawn(ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = done.clone();
         let thread = thread::Builder::new()
             .name("hantek-usb".to_string())
-            .spawn(move || Worker::new(cmd_rx, event_tx, ctx).run())
+            .spawn(move || {
+                Worker::new(cmd_rx, event_tx, ctx).run();
+                ended.store(true, Ordering::Relaxed);
+            })
             .expect("failed to spawn the device thread");
         Self {
-            tx: Some(cmd_tx),
+            tx: cmd_tx,
             rx: event_rx,
             thread: Some(thread),
+            done,
         }
     }
 
     pub fn send(&self, command: Command) {
-        let sent = self.tx.as_ref().is_some_and(|tx| tx.send(command).is_ok());
-        if !sent {
+        if self.tx.send(command).is_err() {
             warn!("device thread is gone");
+        }
+    }
+
+    /// Something to call from any thread when the program is to end and
+    /// nothing else may get to it, as on a signal: it has the device left
+    /// in order, and returns once that is done or has taken too long.
+    pub fn quitter(&self) -> impl Fn() + Send + 'static {
+        let tx = self.tx.clone();
+        let done = self.done.clone();
+        move || {
+            let _ = tx.send(Command::Quit);
+            let since = Instant::now();
+            while !done.load(Ordering::Relaxed) && since.elapsed() < QUIT_TIMEOUT {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -321,6 +350,7 @@ impl Worker {
             };
 
             match command {
+                Some(Command::Quit) => break,
                 Some(command) => self.handle(command),
                 // Once per burst of changes, not once per change.
                 None if self.readback_pending => self.readback(),
@@ -343,6 +373,8 @@ impl Worker {
 
     fn handle(&mut self, command: Command) {
         match command {
+            // Ends the thread before it gets here.
+            Command::Quit => {}
             Command::Connect => {
                 self.disconnect();
                 match self.connect() {
@@ -464,6 +496,10 @@ impl Worker {
                 .unwrap_or_else(|_| "Hantek".to_string()),
             device.usb.get_product().unwrap_or_default(),
         );
+
+        // A program that was killed while it captured has left the device
+        // locked, its keys and its screen off.
+        device.set_remote_control(false).map_err(|e| describe(&e))?;
 
         // The steps below start the scope, the device does that after every
         // capture. Find out first whether it was stopped, to stop it again.
