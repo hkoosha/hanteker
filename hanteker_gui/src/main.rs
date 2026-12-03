@@ -2,6 +2,7 @@
 
 mod app;
 mod device;
+mod measure;
 mod screen;
 mod settings;
 

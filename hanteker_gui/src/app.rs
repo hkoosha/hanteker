@@ -7,10 +7,11 @@ use hanteker_lib::device::cfg::{
 use hanteker_lib::models::hantek2d42::DmmReading;
 
 use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
+use crate::measure;
 use crate::screen::{self, Marker, ScreenInfo, Trace, CHANNEL_COLORS};
 use crate::settings::{
-    format_volts, pretty_unit, probe_factor, scale_volts, AwgSettings, Settings, H_DIVS,
-    NUM_CHANNELS, SAMPLES_PER_DIV, V_DIVS,
+    format_volts, pretty_unit, probe_factor, scale_volts, time_scale_secs, AwgSettings, Settings,
+    H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, V_DIVS,
 };
 
 /// Choices for how much to capture, in horizontal divisions around the
@@ -748,6 +749,7 @@ impl HantekerApp {
             ui.weak("No data captured yet.");
             return;
         }
+        let secs_per_sample = time_scale_secs(&self.settings.time_scale) / SAMPLES_PER_DIV as f64;
         for trace in &self.traces {
             let Some((min, max, mean)) = trace.min_max_mean() else {
                 continue;
@@ -767,6 +769,28 @@ impl HantekerApp {
                 ui.label(format!("Min {}", format_volts(volts(min))));
                 ui.separator();
                 ui.label(format!("Max {}", format_volts(volts(max))));
+
+                let cycles = measure::cycles(&trace.divs);
+                if let Some(rms) = measure::rms(&trace.divs, cycles.as_ref(), volts) {
+                    ui.separator();
+                    ui.label(format!("RMS {}", format_volts(rms)));
+                }
+                ui.separator();
+                match &cycles {
+                    Some(cycles) => {
+                        let period = cycles.period as f64 * secs_per_sample;
+                        ui.label(format!("Freq {}", format_si(1.0 / period, "Hz")));
+                        ui.separator();
+                        ui.label(format!("Period {}", format_si(period, "s")));
+                        ui.separator();
+                        ui.label(format!("Duty {:.1} %", cycles.duty * 100.0));
+                    }
+                    None => {
+                        ui.weak("Freq —").on_hover_text(
+                            "Needs at least one whole period of the signal in the window.",
+                        );
+                    }
+                }
             });
         }
     }

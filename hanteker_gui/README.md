@@ -18,3 +18,6 @@ the device, a narrower window updates faster.
 The markers on the edges of the screen can be dragged: channel positions on
 the left, the trigger level on the right, the trigger point on top. A double
 click centres them.
+
+Below the screen are measurements taken from the captured samples: voltages,
+and frequency, period and duty cycle if the window holds a whole period.
