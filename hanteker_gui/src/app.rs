@@ -408,8 +408,16 @@ impl HantekerApp {
             self.dmm_reading = None;
         }
 
+        // With the trigger mode Single the device stops after a capture, but
+        // reading that capture starts it again: left to itself, Run would
+        // go on and on. It is to end after the one capture then.
+        let single = self.settings.trigger_mode == TriggerMode::Single;
         let acquire = Acquire {
-            mode: if dmm { AcquireMode::Stop } else { self.mode },
+            mode: match self.mode {
+                _ if dmm => AcquireMode::Stop,
+                AcquireMode::Run if single => AcquireMode::Single,
+                mode => mode,
+            },
             channels: self.settings.enabled_channels(),
             // The whole screen of the device.
             samples: H_DIVS as usize * SAMPLES_PER_DIV,
