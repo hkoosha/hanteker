@@ -43,14 +43,31 @@ pub(crate) const SCOPE_TRIGGER_SLOPE: u8 = 0x11;
 pub(crate) const SCOPE_TRIGGER_MODE: u8 = 0x12;
 pub(crate) const SCOPE_TRIGGER_LEVEL: u8 = 0x14;
 
-// TODO how to send this to device?
-#[allow(dead_code)]
+/// Setting command, without a value: what the Auto key of the device does.
+/// The device does not answer until it is done.
 pub(crate) const SCOPE_AUTO_SETTING: u8 = 0x13;
+
+// Setting command 0x17 is the self-calibration of the device, the one in its
+// menu. It is not to be sent by a program that does not mean exactly that,
+// so it has no name here.
 
 /// Read command: all of the scope settings.
 pub(crate) const SCOPE_READ_SETTINGS: u8 = 0x15;
 /// Read command: next packet of capture data.
 pub(crate) const SCOPE_START_RECV: u8 = 0x16;
+/// Read command: all of the sample memory, about 3072 samples a channel at
+/// 1 us per division, one channel after the other, in packets of 64 bytes
+/// that the device sends without being asked for each.
+///
+/// Not used, because it does not arrive. The device puts the next packet in
+/// its buffer without waiting for the host to take the one before: about
+/// every second packet is lost, and many of the others have their end
+/// overwritten with later samples. A host can not ask any faster than a
+/// single large read does. In remote control the memory stays as it is, so
+/// the pieces of many such reads can be put together, but nothing in them
+/// tells where a piece belongs.
+#[allow(dead_code)]
+pub(crate) const SCOPE_READ_MEMORY: u8 = 0x17;
 
 pub(crate) const SCOPE_VAL_COUPLING_AC: u8 = 0x00;
 pub(crate) const SCOPE_VAL_COUPLING_DC: u8 = 0x01;
