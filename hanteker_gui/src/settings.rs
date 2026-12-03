@@ -83,15 +83,23 @@ fn units_to_div(units: u8, half_span_divs: f32) -> f32 {
     units as f32 / UNITS_PER_DIV - half_span_divs
 }
 
+/// Takes over a position the device reports, unless it is the one known
+/// here already: the controls round a little differently, and a value that
+/// changes by that would be sent to the device again, over and over.
+fn take_units(div: &mut f32, units: u8, half_span_divs: f32) {
+    if div_to_units(*div, half_span_divs) != units as f32 {
+        *div = units_to_div(units, half_span_divs);
+    }
+}
+
 impl Settings {
     /// Takes over what the device reports. Values this program does not know
     /// are left as they are; they get sent to the device with the next sync.
     pub fn apply_raw(&mut self, raw: &RawScopeSettings) {
-        self.function = DeviceFunction::Scope;
         for (channel, raw) in self.channels.iter_mut().zip(&raw.channels) {
             channel.enabled = raw.enabled;
             channel.bw_limit = raw.bandwidth_limit;
-            channel.offset_div = units_to_div(raw.offset, V_DIVS / 2.0);
+            take_units(&mut channel.offset_div, raw.offset, V_DIVS / 2.0);
             if let Some(v) = Coupling::my_iter().nth(raw.coupling as usize) {
                 channel.coupling = v;
             }
@@ -105,7 +113,12 @@ impl Settings {
         if let Some(v) = TimeScale::my_iter().nth(raw.time_scale as usize) {
             self.time_scale = v;
         }
-        self.time_offset_div = units_to_div(raw.time_offset, H_DIVS / 2.0);
+        // The device reports only the low byte of the time offset, which
+        // goes up to 300. If that fits what is known here, keep it.
+        let known = div_to_units(self.time_offset_div, H_DIVS / 2.0) as u32;
+        if (known & 0xff) as u8 != raw.time_offset {
+            self.time_offset_div = units_to_div(raw.time_offset, H_DIVS / 2.0);
+        }
         if (raw.trigger_source as usize) < NUM_CHANNELS {
             self.trigger_source = raw.trigger_source as usize + 1;
         }
@@ -115,11 +128,7 @@ impl Settings {
         if let Some(v) = TriggerMode::my_iter().nth(raw.trigger_mode as usize) {
             self.trigger_mode = v;
         }
-        self.trigger_level_div = Self::trigger_level_div_of(raw);
-    }
-
-    pub fn trigger_level_div_of(raw: &RawScopeSettings) -> f32 {
-        units_to_div(raw.trigger_level, V_DIVS / 2.0)
+        take_units(&mut self.trigger_level_div, raw.trigger_level, V_DIVS / 2.0);
     }
 
     pub fn enabled_channels(&self) -> Vec<usize> {
@@ -136,6 +145,16 @@ impl Settings {
         macro_rules! changed {
             ($($field:tt)+) => {
                 old.map_or(true, |old| old.$($field)+ != self.$($field)+)
+            };
+        }
+
+        // Positions count as changed only if the device would see it: the
+        // controls round what the device reported a little differently.
+        macro_rules! moved {
+            ($span:expr, $($field:tt)+) => {
+                old.map_or(true, |old| {
+                    div_to_units(old.$($field)+, $span) != div_to_units(self.$($field)+, $span)
+                })
             };
         }
 
@@ -158,7 +177,7 @@ impl Settings {
                 let v = self.channels[idx].scale.clone();
                 actions.push(Box::new(move |d| d.set_channel_scale(ch, v)));
             }
-            if changed!(channels[idx].offset_div) {
+            if moved!(V_DIVS / 2.0, channels[idx].offset_div) {
                 let v = div_to_units(self.channels[idx].offset_div, V_DIVS / 2.0) as u8;
                 actions.push(Box::new(move |d| d.set_channel_offset(ch, v)));
             }
@@ -182,7 +201,7 @@ impl Settings {
             let v = self.time_scale.clone();
             actions.push(Box::new(move |d| d.set_time_scale(v)));
         }
-        if changed!(time_offset_div) {
+        if moved!(H_DIVS / 2.0, time_offset_div) {
             let v = div_to_units(self.time_offset_div, H_DIVS / 2.0) as u32;
             actions.push(Box::new(move |d| d.set_time_offset(v)));
         }
@@ -198,7 +217,7 @@ impl Settings {
             let v = self.trigger_mode.clone();
             actions.push(Box::new(move |d| d.set_trigger_mode(v)));
         }
-        if changed!(trigger_level_div) {
+        if moved!(V_DIVS / 2.0, trigger_level_div) {
             let v = div_to_units(self.trigger_level_div, V_DIVS / 2.0) as u8;
             actions.push(Box::new(move |d| d.set_trigger_level(v)));
         }

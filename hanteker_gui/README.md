@@ -12,5 +12,9 @@ the reading, with minimum, maximum and average.
 
 The device sends captured data slowly, under 1000 samples per second, and
 pauses its acquisition meanwhile. The `Window` setting chooses how much to
-capture around the trigger point: 12 divisions is the whole screen of the
-device, a narrower window updates faster.
+capture around the centre of the screen: 12 divisions is the whole screen of
+the device, a narrower window updates faster.
+
+The markers on the edges of the screen can be dragged: channel positions on
+the left, the trigger level on the right, the trigger point on top. A double
+click centres them.

@@ -15,6 +15,10 @@ use crate::settings::Action;
 const USB_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Pause between attempts while the device has nothing captured.
 const WAIT_DELAY: Duration = Duration::from_millis(30);
+/// Pause between captures. The device stops its own acquisition for as long
+/// as a capture is transferred, and is hardly usable by its own controls
+/// without some time in between.
+const CAPTURE_GAP: Duration = Duration::from_millis(400);
 /// Pause between multimeter readings; the meter itself updates a few times
 /// per second.
 const DMM_POLL: Duration = Duration::from_millis(200);
@@ -108,6 +112,8 @@ struct Worker {
     acquire: Acquire,
     /// Settings were changed and not read back yet.
     readback_pending: bool,
+    /// When the next capture of a running acquisition is due.
+    next_capture: Instant,
     /// Whether the scope itself was running before acquisition began.
     was_running: bool,
     /// Keep reading the multimeter.
@@ -181,6 +187,7 @@ impl Worker {
                 samples: 0,
             },
             readback_pending: false,
+            next_capture: Instant::now(),
             was_running: true,
             dmm: false,
             dmm_failing: false,
@@ -199,13 +206,21 @@ impl Worker {
 
     fn run(mut self) {
         loop {
-            // Idle: block until told what to do. Acquiring: only pick up what
-            // is already queued, then go on capturing.
-            let command = if self.acquiring() || self.readback_pending {
+            // Idle: block until told what to do. Otherwise go on with the
+            // work as soon as nothing is queued, or when its time has come.
+            let capture_in = self.next_capture.saturating_duration_since(Instant::now());
+            let command = if self.readback_pending || (self.acquiring() && capture_in.is_zero()) {
                 match self.rx.try_recv() {
                     Ok(command) => Some(command),
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => break,
+                }
+            } else if self.acquiring() {
+                match self.rx.recv_timeout(capture_in) {
+                    Ok(command) => Some(command),
+                    // Around the loop once more, the capture is due then.
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             } else if self.dmm && self.device.is_some() {
                 match self.rx.recv_timeout(DMM_POLL) {
@@ -224,7 +239,12 @@ impl Worker {
                 Some(command) => self.handle(command),
                 // Once per burst of changes, not once per change.
                 None if self.readback_pending => self.readback(),
-                None if self.acquiring() => self.capture(),
+                None if self.acquiring() => {
+                    self.capture();
+                    // See what was changed on the device in the meantime.
+                    self.readback_pending = self.acquiring();
+                    self.next_capture = Instant::now() + CAPTURE_GAP;
+                }
                 None => self.read_dmm(),
             }
         }
@@ -288,6 +308,7 @@ impl Worker {
             .read_scope_settings()
             .map_or(true, |settings| settings.running);
         self.was_running = running;
+        self.next_capture = Instant::now();
         if running {
             Ok(())
         } else {

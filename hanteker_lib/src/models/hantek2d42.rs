@@ -599,7 +599,8 @@ impl Hantek2D42 {
     ///
     /// The device sends the samples of whatever channels are enabled on it:
     /// interleaved (channel 1 first) if both are, so `channels` should be the
-    /// enabled channels. The samples are taken from around the trigger point.
+    /// enabled channels. The samples are taken from around the centre of the
+    /// screen: around the trigger point, unless the time offset moves that.
     ///
     /// Waits for the device to have data, for as long as the USB timeout.
     pub fn capture(
