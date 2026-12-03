@@ -69,6 +69,13 @@ pub struct HantekerApp {
     traces: Vec<Trace>,
     error: Option<String>,
 
+    /// Cursors on the scope screen, in divisions from its centre. They are
+    /// of this program alone, the device knows nothing of them.
+    cursors_time_on: bool,
+    cursors_time: [f32; 2],
+    cursors_level_on: bool,
+    cursors_level: [f32; 2],
+
     dmm_mode: DmmMode,
     /// The mode was chosen here and the device has not been told yet.
     dmm_mode_pending: bool,
@@ -102,6 +109,10 @@ impl HantekerApp {
             sent_acquire: None,
             waiting: false,
             traces: Vec::new(),
+            cursors_time_on: false,
+            cursors_time: [-2.0, 2.0],
+            cursors_level_on: false,
+            cursors_level: [-1.0, 1.0],
             error: None,
             dmm_mode: DmmMode::DcV,
             dmm_mode_pending: false,
@@ -697,7 +708,8 @@ impl HantekerApp {
             _ => H_DIVS as usize,
         };
 
-        let readout_height = 24.0 * self.traces.len().max(1) as f32;
+        // The measurements of each trace and the two rows of cursors.
+        let readout_height = 24.0 * (self.traces.len().max(1) + 2) as f32;
         let mut size = ui.available_size();
         size.y = (size.y - readout_height).max(100.0);
 
@@ -713,6 +725,8 @@ impl HantekerApp {
                     div: settings.trigger_level_div,
                 }),
                 time_div: settings.time_offset_div,
+                cursors_time: self.cursors_time_on.then_some(self.cursors_time),
+                cursors_level: self.cursors_level_on.then_some(self.cursors_level),
                 caption: &caption,
                 state,
                 state_color,
@@ -731,7 +745,71 @@ impl HantekerApp {
             self.settings.time_offset_div = div;
         }
 
+        if let Some((idx, div)) = action.cursor_time {
+            self.cursors_time[idx] = div;
+        }
+        if let Some((idx, div)) = action.cursor_level {
+            self.cursors_level[idx] = div;
+        }
+
         self.readout(ui);
+        self.cursor_readout(ui);
+    }
+
+    /// The cursors: whether they are shown and what they read.
+    fn cursor_readout(&mut self, ui: &mut egui::Ui) {
+        let name = |text: &str| RichText::new(text).color(screen::CURSOR_COLOR);
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.cursors_time_on, name("Time cursors"))
+                .on_hover_text(
+                    "Two cursors to drag on the screen. Times are from the trigger point.",
+                );
+            if self.cursors_time_on {
+                let secs_per_div = time_scale_secs(&self.settings.time_scale);
+                let time = |div: f32| (div - self.settings.time_offset_div) as f64 * secs_per_div;
+                let [x1, x2] = self.cursors_time.map(time);
+                ui.label(format!("X1 {}", format_si(x1, "s")));
+                ui.separator();
+                ui.label(format!("X2 {}", format_si(x2, "s")));
+                ui.separator();
+                let delta = x2 - x1;
+                ui.label(format!("Δt {}", format_si(delta, "s")));
+                ui.separator();
+                if delta == 0.0 {
+                    ui.weak("1/Δt —");
+                } else {
+                    ui.label(format!("1/Δt {}", format_si(1.0 / delta.abs(), "Hz")));
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.cursors_level_on, name("Voltage cursors"))
+                .on_hover_text(
+                    "Two cursors to drag on the screen, read in the scale of each channel.",
+                );
+            if self.cursors_level_on {
+                let [y1, y2] = self.cursors_level;
+                for (idx, channel) in self.settings.channels.iter().enumerate() {
+                    if !channel.enabled {
+                        continue;
+                    }
+                    let volts_per_div = scale_volts(&channel.scale) * probe_factor(&channel.probe);
+                    let volts = |div: f32| (div - channel.offset_div) * volts_per_div;
+                    ui.colored_label(
+                        CHANNEL_COLORS[idx],
+                        RichText::new(format!("CH{}", idx + 1)).strong(),
+                    );
+                    ui.label(format!("Y1 {}", format_volts(volts(y1))));
+                    ui.separator();
+                    ui.label(format!("Y2 {}", format_volts(volts(y2))));
+                    ui.separator();
+                    ui.label(format!("ΔV {}", format_volts((y2 - y1) * volts_per_div)));
+                    ui.add_space(12.0);
+                }
+            }
+        });
     }
 
     fn dmm_view(&mut self, ui: &mut egui::Ui) {
