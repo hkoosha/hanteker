@@ -4,7 +4,12 @@ pub(crate) const VENDOR_ID__2D42: u16 = 0x0483;
 pub(crate) const PRODUCT_ID__2D42: u16 = 0x2d42;
 
 pub(crate) const FUNC_SCOPE_SETTING: u16 = 0x0000;
-pub(crate) const FUNC_SCOPE_CAPTURE: u16 = 0x0100;
+/// Commands under this function make the device send a reply.
+pub(crate) const FUNC_SCOPE_READ: u16 = 0x0100;
+/// The commands under this function are the multimeter modes.
+pub(crate) const FUNC_DMM_SETTING: u16 = 0x0001;
+/// Makes the device send the multimeter reading, whatever the command.
+pub(crate) const FUNC_DMM_READ: u16 = 0x0101;
 pub(crate) const FUNC_AWG_SETTING: u16 = 0x0002;
 pub(crate) const FUNC_SCREEN_SETTING: u16 = 0x0003;
 
@@ -36,6 +41,9 @@ pub(crate) const SCOPE_TRIGGER_LEVEL: u8 = 0x14;
 #[allow(dead_code)]
 pub(crate) const SCOPE_AUTO_SETTING: u8 = 0x13;
 
+/// Read command: all of the scope settings.
+pub(crate) const SCOPE_READ_SETTINGS: u8 = 0x15;
+/// Read command: next packet of capture data.
 pub(crate) const SCOPE_START_RECV: u8 = 0x16;
 
 pub(crate) const SCOPE_VAL_COUPLING_AC: u8 = 0x00;
