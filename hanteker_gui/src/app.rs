@@ -18,8 +18,8 @@ use crate::screen::{
 };
 use crate::settings::{
     Action, AwgSettings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, Settings, V_DIVS, capture_secs,
-    format_volts, format_wait, pretty_unit, probe_factor, samples_per_div, scale_volts,
-    time_scale_secs,
+    format_scale, format_volts, format_wait, pretty_unit, probe_factor, samples_per_div,
+    scale_volts, time_scale_secs,
 };
 use crate::state::State;
 
@@ -904,6 +904,8 @@ impl HantekerApp {
     fn channel_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
         let color = CHANNEL_COLORS[idx];
         let channel = &mut self.settings.channels[idx];
+        // The scale is told with the probe in it, as on the device.
+        let probe = channel.probe.clone();
         section(
             ui,
             &format!("Channel {}", idx + 1),
@@ -919,7 +921,7 @@ impl HantekerApp {
                             ("scale", idx),
                             &mut channel.scale,
                             Scale::my_iter(),
-                            |v| format!("{}/div", pretty_unit(v)),
+                            |v| format!("{}/div", format_scale(v, &probe)),
                         );
                         ui.end_row();
 
@@ -1210,7 +1212,8 @@ impl HantekerApp {
         let mut caption = String::new();
         for (idx, channel) in settings.channels.iter().enumerate() {
             if channel.enabled {
-                caption += &format!("CH{} {}/div    ", idx + 1, pretty_unit(&channel.scale));
+                let scale = format_scale(&channel.scale, &channel.probe);
+                caption += &format!("CH{} {}/div    ", idx + 1, scale);
             }
         }
         caption += &format!("H {}/div", pretty_unit(&settings.time_scale));
@@ -1368,7 +1371,10 @@ impl HantekerApp {
                     .collect(),
             });
         }
-        let scale = |idx: usize| pretty_unit(&self.settings.channels[idx].scale);
+        let scale = |idx: usize| {
+            let channel = &self.settings.channels[idx];
+            format_scale(&channel.scale, &channel.probe)
+        };
         let caption = format!("X CH1 {}/div    Y CH2 {}/div", scale(0), scale(1));
         screen::show_graph(
             ui,
