@@ -401,7 +401,11 @@ impl HantekerApp {
                 let running = self.mode == AcquireMode::Run;
                 let label = if running { "Stop" } else { "Run" };
                 if ui
-                    .add_sized([64.0, 0.0], egui::Button::new(label).selected(running))
+                    .add(
+                        egui::Button::new(label)
+                            .selected(running)
+                            .min_size(egui::vec2(64.0, 0.0)),
+                    )
                     .clicked()
                 {
                     self.mode = if running {
@@ -599,7 +603,11 @@ impl HantekerApp {
                     for (on, label) in [(true, "On"), (false, "Off")] {
                         let selected = self.awg_output == Some(on);
                         if ui
-                            .add_sized([64.0, 0.0], egui::Button::new(label).selected(selected))
+                            .add(
+                                egui::Button::new(label)
+                                    .selected(selected)
+                                    .min_size(egui::vec2(64.0, 0.0)),
+                            )
                             .clicked()
                         {
                             output = Some(on);
