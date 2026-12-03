@@ -78,6 +78,9 @@ pub enum Hantek2D42Error {
 /// [`crate::device::cfg`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawChannelSettings {
+    /// While the scope runs, whether the channel is on. While it is stopped,
+    /// whether the channel is in the capture it holds: turning a channel on
+    /// or off then shows only once the scope is started.
     pub enabled: bool,
     pub coupling: u8,
     pub probe: u8,

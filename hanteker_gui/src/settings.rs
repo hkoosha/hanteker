@@ -101,6 +101,23 @@ fn take_units(div: &mut f32, units: u8, half_span_divs: f32) {
 }
 
 impl Settings {
+    /// Takes over what the device reports now, after `apply_raw` has been
+    /// used once.
+    ///
+    /// But for whether the channels are on if the scope is stopped: it then
+    /// reports the channels of the capture it holds. A channel turned on or
+    /// off meanwhile, here or with its keys, it does not tell before it is
+    /// started. What is known here is the better guess then.
+    pub fn follow_raw(&mut self, raw: &RawScopeSettings) {
+        let enabled: Vec<bool> = self.channels.iter().map(|c| c.enabled).collect();
+        self.apply_raw(raw);
+        if !raw.running {
+            for (channel, enabled) in self.channels.iter_mut().zip(enabled) {
+                channel.enabled = enabled;
+            }
+        }
+    }
+
     /// Takes over what the device reports. Values this program does not know
     /// are left as they are; they get sent to the device with the next sync.
     pub fn apply_raw(&mut self, raw: &RawScopeSettings) {
@@ -121,8 +138,6 @@ impl Settings {
         if let Some(v) = TimeScale::my_iter().nth(raw.time_scale as usize) {
             self.time_scale = v;
         }
-        // The device reports only the low byte of the time offset, which
-        // goes up to 300. If that fits what is known here, keep it.
         // The device can have its trigger point beyond the edges of the
         // screen, the controls here can not.
         let limit = (H_DIVS * UNITS_PER_DIV) as i16;
@@ -557,6 +572,7 @@ pub fn format_volts(volts: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hanteker_lib::models::hantek2d42::RawChannelSettings;
 
     fn readback(settings: &AwgSettings) -> AwgReadback {
         AwgReadback {
@@ -665,6 +681,43 @@ mod tests {
         assert_eq!(format_wait(15.4), "15 s");
         assert_eq!(format_wait(307.2), "5 min 07 s");
         assert_eq!(format_wait(15360.25), "4 h 16 min");
+    }
+
+    #[test]
+    fn follow_stopped() {
+        let channel = RawChannelSettings {
+            enabled: true,
+            coupling: 1,
+            probe: 0,
+            bandwidth_limit: false,
+            scale: 6,
+            offset: 100,
+        };
+        let mut raw = RawScopeSettings {
+            channels: [channel.clone(), channel],
+            running: false,
+            time_scale: 0x10,
+            time_offset: 150,
+            trigger_source: 0,
+            trigger_slope: 0,
+            trigger_mode: 0,
+            trigger_level: 100,
+        };
+        let mut settings = Settings::default();
+        settings.apply_raw(&raw);
+        assert!(settings.channels[1].enabled);
+
+        // Turned off here while stopped: the device goes on reporting it.
+        settings.channels[1].enabled = false;
+        raw.channels[0].scale = 7;
+        settings.follow_raw(&raw);
+        assert!(!settings.channels[1].enabled);
+        assert_eq!(settings.channels[0].scale, Scale::v2);
+
+        // Once it runs it tells.
+        raw.running = true;
+        settings.follow_raw(&raw);
+        assert!(settings.channels[1].enabled);
     }
 
     #[test]
