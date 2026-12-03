@@ -14,8 +14,9 @@ use crate::export::{self, Saved};
 use crate::measure;
 use crate::screen::{self, Marker, ScreenInfo, Trace, Waveform, CHANNEL_COLORS};
 use crate::settings::{
-    format_volts, pretty_unit, probe_factor, samples_per_div, scale_volts, time_scale_secs,
-    AwgSettings, Settings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, V_DIVS,
+    capture_secs, format_volts, format_wait, pretty_unit, probe_factor, samples_per_div,
+    scale_volts, time_scale_secs, AwgSettings, Settings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV,
+    V_DIVS,
 };
 
 const OK_COLOR: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x6a);
@@ -27,6 +28,13 @@ const IDLE_COLOR: Color32 = Color32::from_rgb(0x90, 0x98, 0xa0);
 /// old mode or its values for a moment. Only later a different mode means it
 /// was changed on the device, and only later readings count for statistics.
 const DMM_MODE_SETTLE: Duration = Duration::from_millis(1500);
+
+/// A capture that takes the device this long or longer gets its progress
+/// shown.
+const SLOW_CAPTURE_SECS: f64 = 1.0;
+
+/// A slow capture this much late is taken to wait for its trigger.
+const OVERDUE_SECS: f64 = 1.5;
 
 /// Minimum, maximum and average of the multimeter readings.
 #[derive(Default)]
@@ -79,6 +87,10 @@ pub struct HantekerApp {
     mode: AcquireMode,
     sent_acquire: Option<Acquire>,
     waiting: bool,
+    /// Since when the device is at the capture that comes next, and at
+    /// which time base, as far as known here: it does not tell.
+    capture_since: Instant,
+    capture_scale: TimeScale,
 
     traces: Vec<Trace>,
     error: Option<String>,
@@ -144,6 +156,8 @@ impl HantekerApp {
             mode: AcquireMode::Stop,
             sent_acquire: None,
             waiting: false,
+            capture_since: Instant::now(),
+            capture_scale: TimeScale::ms1,
             traces: Vec::new(),
             cursors_time_on: false,
             cursors_time: [-2.0, 2.0],
@@ -283,6 +297,7 @@ impl HantekerApp {
                     self.traces =
                         screen::decode(&capture, samples_per_div(&self.settings.time_scale));
                     self.waiting = false;
+                    self.capture_since = Instant::now();
                     self.rate_count += 1;
                 }
                 Event::Waiting => self.waiting = true,
@@ -381,6 +396,7 @@ impl HantekerApp {
         if self.sent_acquire.as_ref() != Some(&acquire) {
             self.device.send(Command::Acquire(acquire.clone()));
             self.sent_acquire = Some(acquire);
+            self.capture_since = Instant::now();
         }
     }
 
@@ -953,11 +969,33 @@ impl HantekerApp {
         }
         caption += &format!("H {}/div", pretty_unit(&settings.time_scale));
 
+        // A change of the time base makes the device start over.
+        if self.capture_scale != settings.time_scale {
+            self.capture_scale = settings.time_scale.clone();
+            self.capture_since = Instant::now();
+        }
         let (state, state_color) = match (&self.link, self.mode, self.waiting) {
-            (Link::Connected(_), AcquireMode::Stop, _) => ("STOP", ERROR_COLOR),
-            (Link::Connected(_), _, true) => ("WAIT", WARN_COLOR),
-            (Link::Connected(_), _, false) => ("RUN", OK_COLOR),
-            _ => ("OFFLINE", IDLE_COLOR),
+            (Link::Connected(_), AcquireMode::Stop, _) => ("STOP".to_owned(), ERROR_COLOR),
+            (Link::Connected(_), _, waiting) => {
+                // At the slow time bases the device has nothing to give for
+                // a long time, trigger or not: tell how far it is.
+                let takes = capture_secs(&settings.time_scale);
+                let elapsed = self.capture_since.elapsed().as_secs_f64();
+                if takes >= SLOW_CAPTURE_SECS && elapsed < takes + OVERDUE_SECS {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    let state = format!(
+                        "RUN    {} of {}",
+                        format_wait(elapsed.min(takes)),
+                        format_wait(takes)
+                    );
+                    (state, OK_COLOR)
+                } else if waiting {
+                    ("WAIT".to_owned(), WARN_COLOR)
+                } else {
+                    ("RUN".to_owned(), OK_COLOR)
+                }
+            }
+            _ => ("OFFLINE".to_owned(), IDLE_COLOR),
         };
 
         let offsets: Vec<Marker> = settings
@@ -993,7 +1031,7 @@ impl HantekerApp {
                 cursors_level: self.cursors_level_on.then_some(self.cursors_level),
                 smooth: self.smooth,
                 caption: &caption,
-                state,
+                state: &state,
                 state_color,
             },
         );

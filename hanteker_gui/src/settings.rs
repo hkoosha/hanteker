@@ -497,6 +497,33 @@ pub fn samples_per_div(scale: &TimeScale) -> f32 {
     }
 }
 
+/// Samples the device takes for a capture: more than the screen shows.
+const MEMORY_SAMPLES: f64 = 3072.0;
+
+/// What a capture takes the device on top of the sampling.
+const CAPTURE_OVERHEAD_SECS: f64 = 0.25;
+
+/// How long the device takes for a capture at a time base, as measured from
+/// 1 ms to 500 ms per division. It fills all of its memory before it hands
+/// out anything, two and a half screens of it, and nothing of a capture can
+/// be had before it is complete.
+pub fn capture_secs(scale: &TimeScale) -> f64 {
+    let secs_per_sample = time_scale_secs(scale) / samples_per_div(scale) as f64;
+    MEMORY_SAMPLES * secs_per_sample + CAPTURE_OVERHEAD_SECS
+}
+
+/// A time to wait, the way one says it: "15 s", "5 min 07 s", "4 h 16 min".
+pub fn format_wait(secs: f64) -> String {
+    let secs = secs.max(0.0).round() as u64;
+    if secs < 60 {
+        format!("{} s", secs)
+    } else if secs < 3600 {
+        format!("{} min {:02} s", secs / 60, secs % 60)
+    } else {
+        format!("{} h {:02} min", secs / 3600, secs % 3600 / 60)
+    }
+}
+
 pub fn pretty_unit(value: &impl Display) -> String {
     let raw = value.to_string();
     let split = raw.find(|c: char| c.is_ascii_digit()).unwrap_or(raw.len());
@@ -623,6 +650,18 @@ mod tests {
         assert_eq!(awg.shape(0.9), Some(-1.0));
         awg.waveform = AwgType::Arb2;
         assert_eq!(awg.shape(0.5), None);
+    }
+
+    #[test]
+    fn capture_times() {
+        // Measured: 1.8 s, 3.3 s and 15.4 s.
+        assert!((capture_secs(&TimeScale::ms50) - 1.786).abs() < 1e-3);
+        assert!((capture_secs(&TimeScale::ms100) - 3.322).abs() < 1e-3);
+        assert!((capture_secs(&TimeScale::ms500) - 15.61).abs() < 1e-3);
+
+        assert_eq!(format_wait(15.4), "15 s");
+        assert_eq!(format_wait(307.2), "5 min 07 s");
+        assert_eq!(format_wait(15360.25), "4 h 16 min");
     }
 
     #[test]

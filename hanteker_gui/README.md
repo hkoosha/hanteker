@@ -18,6 +18,11 @@ has nothing to do but to answer, and sends captures about a hundred times as
 fast. `Stop` unlocks it. If the program gets killed while running, connect
 and disconnect once more to unlock the device.
 
+At the slow time bases a capture takes long: the device fills all of its
+memory first, two and a half screens of it, and gives nothing before it is
+done. That is 15 seconds at 500 ms per division and half a minute at one
+second. The screen tells how far the capture is.
+
 `Auto` lets the device find settings that show the signal, as its own Auto
 key does. It takes the device about a quarter of a minute, in which it
 answers nothing.
