@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use crate::device::Capture;
-use crate::settings::{UNITS_PER_DIV, V_DIVS};
+use crate::settings::{H_DIVS, UNITS_PER_DIV, V_DIVS};
 
 /// Sample value at the vertical centre of the screen: a channel positioned
 /// there (offset 100) reads 130 with no signal.
@@ -25,8 +25,14 @@ pub const CURSOR_COLOR: Color32 = Color32::from_rgb(0xe8, 0x8a, 0xd8);
 pub struct Trace {
     /// 1-based channel number.
     pub channel: usize,
-    /// Samples, in divisions from the vertical centre of the screen.
+    /// The samples on the screen, in divisions from its vertical centre.
     pub divs: Vec<f32>,
+    /// Samples per horizontal division.
+    pub per_div: f32,
+    /// Where the first sample is, in divisions from the left edge of the
+    /// screen. Not on it if the edge is between two samples: a little to the
+    /// left then.
+    pub start_div: f32,
 }
 
 impl Trace {
@@ -50,21 +56,35 @@ impl Trace {
 ///
 /// With both channels enabled the device sends the samples interleaved
 /// (ch1, ch2, ch1, ch2, ...).
-pub fn decode(capture: &Capture) -> Vec<Trace> {
+///
+/// The middle of the data is the centre of the screen. At `per_div` samples
+/// per division the data may reach beyond the screen: what does is left out.
+pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
     let step = capture.channels.len().max(1);
     capture
         .channels
         .iter()
         .enumerate()
-        .map(|(idx, &channel)| Trace {
-            channel,
-            divs: capture
+        .map(|(idx, &channel)| {
+            let divs: Vec<f32> = capture
                 .data
                 .iter()
                 .skip(idx)
                 .step_by(step)
                 .map(|&raw| (raw as f32 - ZERO_LEVEL) / UNITS_PER_DIV)
-                .collect(),
+                .collect();
+            // In samples, the edges of the screen need not be on one.
+            let centre = (divs.len() / 2) as f32;
+            let left = (centre - H_DIVS / 2.0 * per_div).max(0.0);
+            let right = centre + H_DIVS / 2.0 * per_div;
+            let first = left.floor() as usize;
+            let end = (right.ceil() as usize + 1).min(divs.len());
+            Trace {
+                channel,
+                divs: divs[first.min(end)..end].to_vec(),
+                per_div,
+                start_div: (first as f32 - left) / per_div,
+            }
         })
         .collect()
 }
@@ -78,7 +98,7 @@ pub struct Marker {
 
 pub struct ScreenInfo<'a> {
     pub traces: &'a [Trace],
-    /// Horizontal divisions shown. The traces are stretched over all of them.
+    /// Horizontal divisions shown.
     pub h_divs: usize,
     /// Zero level of each enabled channel, shown on the left edge.
     pub offsets: &'a [Marker],
@@ -330,12 +350,12 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAct
         if trace.divs.len() < 2 {
             continue;
         }
-        let x_step = rect.width() / (trace.divs.len() - 1) as f32;
+        let x_of = |i: usize| rect.left() + (trace.start_div + i as f32 / trace.per_div) * div_w;
         let points: Vec<Pos2> = trace
             .divs
             .iter()
             .enumerate()
-            .map(|(i, &div)| pos2(rect.left() + i as f32 * x_step, y_of(div)))
+            .map(|(i, &div)| pos2(x_of(i), y_of(div)))
             .collect();
         trace_painter.add(Shape::line(
             points,
@@ -572,4 +592,45 @@ pub fn show_waveform(ui: &mut egui::Ui, size: egui::Vec2, info: &Waveform) {
         font,
         info.state_color,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture(channels: Vec<usize>) -> Capture {
+        let samples = 1200 * channels.len();
+        Capture {
+            channels,
+            data: (0..samples).map(|i| (i % 251) as u8).collect(),
+        }
+    }
+
+    #[test]
+    fn decode_whole() {
+        let traces = decode(&capture(vec![1, 2]), 100.0);
+        assert_eq!(traces.len(), 2);
+        assert_eq!(traces[1].divs.len(), 1200);
+        assert_eq!(traces[1].start_div, 0.0);
+    }
+
+    #[test]
+    fn decode_fast() {
+        // 50 ns per division: samples 525 to 675 are on the screen.
+        let trace = &decode(&capture(vec![1]), 12.5)[0];
+        assert_eq!(trace.divs.len(), 151);
+        assert_eq!(trace.start_div, 0.0);
+        assert_eq!(
+            trace.divs[0],
+            ((525 % 251) as f32 - ZERO_LEVEL) / UNITS_PER_DIV
+        );
+
+        // 5 ns per division: the edges are between samples 592 and 593, and
+        // between 607 and 608.
+        let trace = &decode(&capture(vec![1]), 1.25)[0];
+        assert_eq!(trace.divs.len(), 17);
+        assert!((trace.start_div + 0.4).abs() < 1e-6);
+        let last = trace.start_div + 16.0 / trace.per_div;
+        assert!((last - 12.4).abs() < 1e-5);
+    }
 }

@@ -22,6 +22,10 @@ The markers on the edges of the screen can be dragged: channel positions on
 the left, the trigger level on the right, the trigger point on top. A double
 click centres them.
 
+Below 500 ns per division the device samples no faster, every 4 ns: there
+are fewer samples on the screen the faster the time base, down to fifteen at
+5 ns. They are joined by straight lines.
+
 Below the screen are measurements taken from the captured samples: voltages,
 and frequency, period and duty cycle if the screen holds a whole period.
 
