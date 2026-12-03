@@ -1,40 +1,42 @@
 use std::time::Duration;
 
-use libusb::{ConfigDescriptor, Context, Device, DeviceDescriptor, DeviceHandle, Language, Speed};
 use log::{debug, trace};
+use rusb::{
+    ConfigDescriptor, Context, Device, DeviceDescriptor, DeviceHandle, Language, Speed, UsbContext,
+};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum HantekUsbError {
     #[error("failed to read from usb")]
-    ReadError { error: libusb::Error },
+    ReadError { error: rusb::Error },
 
     #[error("failed to write to usb")]
-    WriteError { error: libusb::Error },
+    WriteError { error: rusb::Error },
 
     #[error("error releasing usb interfaces")]
-    UsbInterfaceReleaseError { error: libusb::Error },
+    UsbInterfaceReleaseError { error: rusb::Error },
 
     #[error("error claiming any of usb interfaces")]
-    UsbInterfaceClaimError { errors: Vec<(u8, libusb::Error)> },
+    UsbInterfaceClaimError { errors: Vec<(u8, rusb::Error)> },
 
     #[error("error reading usb manufacturer string")]
-    ManufacturerReadUsbError { error: libusb::Error },
+    ManufacturerReadUsbError { error: rusb::Error },
 
     #[error("error reading usb product string")]
-    ProductReadUsbError { error: libusb::Error },
+    ProductReadUsbError { error: rusb::Error },
 
     #[error("error reading usb languages")]
-    ReadLanguagesError { error: libusb::Error },
+    ReadLanguagesError { error: rusb::Error },
 
     #[error("failed to get usb devices")]
-    GetUsbDevicesError { error: libusb::Error },
+    GetUsbDevicesError { error: rusb::Error },
 
     #[error("failed to open usb devices")]
-    OpenUsbDeviceError { error: libusb::Error },
+    OpenUsbDeviceError { error: rusb::Error },
 
     #[error("failed to get usb device config")]
-    GetConfigError { error: libusb::Error },
+    GetConfigError { error: rusb::Error },
 
     #[error("no usb language available, can not read product string")]
     ProductReadNoLanguageAvailable,
@@ -66,19 +68,19 @@ impl HantekUsbError {
     }
 }
 
-pub struct HantekUsbDevice<'a> {
+pub struct HantekUsbDevice {
     timeout: Duration,
     claimed_interface: Option<u8>,
-    pub device: Device<'a>,
+    pub device: Device<Context>,
     pub descriptor: DeviceDescriptor,
-    pub handle: DeviceHandle<'a>,
+    pub handle: DeviceHandle<Context>,
     pub language: Option<Language>,
     pub config: ConfigDescriptor,
 }
 
-impl<'a> HantekUsbDevice<'a> {
+impl HantekUsbDevice {
     pub fn open(
-        context: &'a Context,
+        context: &Context,
         timeout: Duration,
         (vid, pid): (u16, u16),
     ) -> Result<Self, HantekUsbError> {
@@ -110,7 +112,7 @@ impl<'a> HantekUsbDevice<'a> {
     fn find_devices(
         context: &Context,
         (vid, pid): (u16, u16),
-    ) -> Result<Vec<(Device, DeviceDescriptor)>, HantekUsbError> {
+    ) -> Result<Vec<(Device<Context>, DeviceDescriptor)>, HantekUsbError> {
         Ok(context
             .devices()
             .map_err(|error| HantekUsbError::GetUsbDevicesError { error })?
@@ -147,7 +149,7 @@ impl<'a> HantekUsbDevice<'a> {
     fn find_single_device(
         context: &Context,
         (vid, pid): (u16, u16),
-    ) -> Result<(Device, DeviceDescriptor), HantekUsbError> {
+    ) -> Result<(Device<Context>, DeviceDescriptor), HantekUsbError> {
         let mut devices = Self::find_devices(context, (vid, pid))?;
 
         match devices.len() {
@@ -162,7 +164,7 @@ impl<'a> HantekUsbDevice<'a> {
     }
 
     fn get_device_language(
-        handle: &DeviceHandle,
+        handle: &DeviceHandle<Context>,
         timeout: Duration,
     ) -> Result<Option<Language>, HantekUsbError> {
         handle
@@ -275,6 +277,8 @@ impl<'a> HantekUsbDevice<'a> {
                 Speed::Full => "Full (12MBps)",
                 Speed::High => "High (480MBps)",
                 Speed::Super => "Super (5000MBps)",
+                Speed::SuperPlus => "SuperPlus (10000MBps)",
+                _ => "Unknown",
             },
             self.get_manufacturer()
                 .unwrap_or_else(|_| "ERROR".to_string()),
