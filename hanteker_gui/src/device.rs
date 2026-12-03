@@ -24,6 +24,61 @@ const DMM_POLL: Duration = Duration::from_millis(200);
 /// anyway. It has no way to tell by itself.
 const IDLE_POLL: Duration = Duration::from_millis(1000);
 
+/// After a channel is turned on or off, the device may hand out captures of
+/// the channels there were before: often the next one, sometimes one or two
+/// later, mostly none, and also if it only gets asked much later. It does
+/// not tell which channels a capture is of. Taken for one of the channels
+/// there are now, two channels come out as one that zigzags between them,
+/// or one channel as two.
+///
+/// So this many captures after such a change are looked at, and dropped if
+/// they look like that: see [`layout_is_wrong`].
+const SUSPECT_CAPTURES: u32 = 3;
+
+/// The mean difference between samples `step` apart.
+fn mean_step(data: &[u8], step: usize) -> f32 {
+    let count = data.len().saturating_sub(step);
+    if count == 0 {
+        return 0.0;
+    }
+    let sum: u32 = data
+        .iter()
+        .zip(&data[step..])
+        .map(|(a, b)| a.abs_diff(*b) as u32)
+        .sum();
+    sum as f32 / count as f32
+}
+
+/// Whether a capture looks like one of other channels than the `channels`
+/// it was asked for. A guess, good for a capture that is suspect anyway.
+///
+/// The samples of two channels alternate. Read as one channel, neighbours
+/// differ by what the channels differ, far more than every second sample
+/// does. One channel read as two gives the same curve twice: a sample is no
+/// further from the one beside it, taken for the other channel, than from
+/// the next of its own. Two channels that show the same look like that, too.
+fn layout_is_wrong(data: &[u8], channels: usize) -> bool {
+    let beside = mean_step(data, 1);
+    let second = mean_step(data, 2);
+    match channels {
+        1 => beside > 3.0 * second + 2.0,
+        2 => {
+            let pairs = data.len() / 2;
+            if pairs == 0 {
+                return false;
+            }
+            let within: u32 = data
+                .iter()
+                .step_by(2)
+                .zip(data.iter().skip(1).step_by(2))
+                .map(|(a, b)| a.abs_diff(*b) as u32)
+                .sum();
+            within as f32 / pairs as f32 <= second + 1.0
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AcquireMode {
     Stop,
@@ -138,6 +193,9 @@ struct Worker {
     usb: Option<rusb::Context>,
     device: Option<Hantek2D42>,
     acquire: Acquire,
+    /// How many of the next captures are not to be trusted: see
+    /// [`SUSPECT_CAPTURES`].
+    suspect_captures: u32,
     /// Settings were changed and not read back yet.
     readback_pending: bool,
     /// When to read the function and the settings back if nothing else does.
@@ -217,6 +275,7 @@ impl Worker {
                 channels: Vec::new(),
                 samples: 0,
             },
+            suspect_captures: 0,
             readback_pending: false,
             next_poll: Instant::now(),
             locked: false,
@@ -327,6 +386,9 @@ impl Worker {
             Command::Acquire(acquire) => {
                 debug!("acquire: {:?}", acquire);
                 let was = self.acquire.mode;
+                if !self.acquire.channels.is_empty() && acquire.channels != self.acquire.channels {
+                    self.suspect_captures = SUSPECT_CAPTURES;
+                }
                 self.acquire = acquire;
                 let result = match (was, self.acquire.mode) {
                     (AcquireMode::Stop, AcquireMode::Run | AcquireMode::Single) => {
@@ -564,7 +626,16 @@ impl Worker {
                 self.emit(Event::Waiting);
                 thread::sleep(WAIT_DELAY);
             }
+            Ok(Some(data))
+                if self.suspect_captures > 0
+                    && layout_is_wrong(&data, self.acquire.channels.len()) =>
+            {
+                debug!("dropped a capture of other channels than asked for");
+                self.suspect_captures -= 1;
+                self.emit(Event::Waiting);
+            }
             Ok(Some(data)) => {
+                self.suspect_captures = self.suspect_captures.saturating_sub(1);
                 self.emit(Event::Capture(Capture {
                     channels: self.acquire.channels.clone(),
                     data,
@@ -583,5 +654,41 @@ impl Worker {
             Err(error) if is_timeout(&error) => self.emit(Event::Waiting),
             Err(error) => self.fail(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sine with a little noise around `level`.
+    fn signal(level: f32, count: usize) -> Vec<u8> {
+        (0..count)
+            .map(|i| {
+                let noise = (i * 7919 % 5) as f32 - 2.0;
+                (level + 40.0 * (i as f32 / 30.0).sin() + noise) as u8
+            })
+            .collect()
+    }
+
+    fn interleave(ch1: &[u8], ch2: &[u8]) -> Vec<u8> {
+        ch1.iter().zip(ch2).flat_map(|(a, b)| [*a, *b]).collect()
+    }
+
+    #[test]
+    fn layouts() {
+        let one = signal(130.0, 1200);
+        let two = interleave(&signal(150.0, 1200), &[80; 1200]);
+        assert!(!layout_is_wrong(&one, 1));
+        assert!(!layout_is_wrong(&two, 2));
+        // Two channels where one was asked for, and the other way round.
+        assert!(layout_is_wrong(&two[..1200], 1));
+        assert!(layout_is_wrong(&signal(130.0, 2400), 2));
+
+        // Two channels crossing each other all the time are two channels.
+        let crossing = interleave(&signal(130.0, 1200), &signal(130.0, 1300)[100..]);
+        assert!(!layout_is_wrong(&crossing, 2));
+        // A flat line is one channel.
+        assert!(!layout_is_wrong(&[130; 1200], 1));
     }
 }
