@@ -1,0 +1,897 @@
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+use hanteker_lib::device::cfg::{
+    AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
+};
+use hanteker_lib::models::hantek2d42::DmmReading;
+
+use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
+use crate::screen::{self, Marker, ScreenInfo, Trace, CHANNEL_COLORS};
+use crate::settings::{
+    format_volts, pretty_unit, probe_factor, scale_volts, AwgSettings, Settings, H_DIVS,
+    NUM_CHANNELS, SAMPLES_PER_DIV, V_DIVS,
+};
+
+/// Choices for how much to capture, in horizontal divisions around the
+/// trigger point. The device sends less than 1000 samples per second, so a
+/// wider window means a slower display. Its screen is 12 divisions wide.
+const WINDOW_CHOICES: [usize; 5] = [2, 4, 6, 8, 12];
+
+const OK_COLOR: Color32 = Color32::from_rgb(0x4c, 0xc3, 0x6a);
+const WARN_COLOR: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x30);
+const ERROR_COLOR: Color32 = Color32::from_rgb(0xe0, 0x5a, 0x4f);
+const IDLE_COLOR: Color32 = Color32::from_rgb(0x90, 0x98, 0xa0);
+
+/// After the multimeter mode is changed here, readings keep reporting the
+/// old mode or its values for a moment. Only later a different mode means it
+/// was changed on the device, and only later readings count for statistics.
+const DMM_MODE_SETTLE: Duration = Duration::from_millis(1500);
+
+/// Minimum, maximum and average of the multimeter readings.
+#[derive(Default)]
+struct DmmStats {
+    min: f64,
+    max: f64,
+    sum: f64,
+    count: u32,
+}
+
+impl DmmStats {
+    fn add(&mut self, value: f64) {
+        if self.count == 0 {
+            self.min = value;
+            self.max = value;
+        }
+        self.min = self.min.min(value);
+        self.max = self.max.max(value);
+        self.sum += value;
+        self.count += 1;
+    }
+}
+
+#[derive(PartialEq)]
+enum Link {
+    Disconnected,
+    Connecting,
+    Connected(String),
+}
+
+pub struct HantekerApp {
+    device: DeviceHandle,
+    link: Link,
+
+    settings: Settings,
+    /// What the device has been told so far.
+    applied: Option<Settings>,
+    awg: AwgSettings,
+
+    /// Width of the captured window, in horizontal divisions.
+    window_divs: usize,
+    mode: AcquireMode,
+    sent_acquire: Option<Acquire>,
+    waiting: bool,
+
+    traces: Vec<Trace>,
+    error: Option<String>,
+
+    dmm_mode: DmmMode,
+    /// The mode the device was told to use, while the multimeter is read.
+    sent_dmm: Option<DmmMode>,
+    dmm_mode_changed: Instant,
+    dmm_reading: Option<DmmReading>,
+    dmm_stats: DmmStats,
+
+    rate_since: Instant,
+    rate_count: u32,
+    rate: f32,
+}
+
+impl HantekerApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self {
+            device: DeviceHandle::spawn(cc.egui_ctx.clone()),
+            link: Link::Disconnected,
+            settings: Settings::default(),
+            applied: None,
+            awg: AwgSettings::default(),
+            window_divs: 6,
+            mode: AcquireMode::Stop,
+            sent_acquire: None,
+            waiting: false,
+            traces: Vec::new(),
+            error: None,
+            dmm_mode: DmmMode::DcV,
+            sent_dmm: None,
+            dmm_mode_changed: Instant::now(),
+            dmm_reading: None,
+            dmm_stats: DmmStats::default(),
+            rate_since: Instant::now(),
+            rate_count: 0,
+            rate: 0.0,
+        }
+    }
+
+    fn connected(&self) -> bool {
+        matches!(self.link, Link::Connected(_))
+    }
+
+    fn connect(&mut self) {
+        self.error = None;
+        self.link = Link::Connecting;
+        self.sent_acquire = None;
+        self.sent_dmm = None;
+        self.device.send(Command::Connect);
+    }
+
+    fn disconnect(&mut self) {
+        self.device.send(Command::Disconnect);
+    }
+
+    fn handle_events(&mut self) {
+        let events: Vec<Event> = self.device.poll().collect();
+        for event in events {
+            match event {
+                Event::Connected(info, raw) => {
+                    self.link = Link::Connected(info);
+                    // Show what the device is set to. If that is not known,
+                    // make the device match what is shown instead.
+                    self.applied = raw.map(|raw| {
+                        self.settings.apply_raw(&raw);
+                        self.settings.clone()
+                    });
+                    self.traces.clear();
+                }
+                Event::Disconnected => {
+                    self.link = Link::Disconnected;
+                    self.mode = AcquireMode::Stop;
+                    self.sent_acquire = None;
+                    self.sent_dmm = None;
+                    self.dmm_reading = None;
+                    self.waiting = false;
+                }
+                Event::Dmm(reading) => {
+                    // Follow a change of mode made on the device.
+                    if let Some(mode) = reading.mode {
+                        if mode != self.dmm_mode
+                            && self.sent_dmm == Some(self.dmm_mode)
+                            && self.dmm_mode_changed.elapsed() > DMM_MODE_SETTLE
+                        {
+                            self.dmm_mode = mode;
+                            self.sent_dmm = Some(mode);
+                            self.dmm_stats = DmmStats::default();
+                        }
+                    }
+                    // Right after a change of mode the readings are still
+                    // those of the old one.
+                    if reading.mode == Some(self.dmm_mode)
+                        && self.dmm_mode_changed.elapsed() > DMM_MODE_SETTLE
+                    {
+                        if let Some(value) = reading.value() {
+                            self.dmm_stats.add(value);
+                        }
+                    }
+                    self.dmm_reading = Some(reading);
+                }
+                Event::Settings(raw) => {
+                    // Moving a channel moves its trigger level along. Take
+                    // that over, unless the user is changing the level.
+                    if let Some(applied) = &mut self.applied {
+                        if self.settings.trigger_level_div == applied.trigger_level_div {
+                            let level = Settings::trigger_level_div_of(&raw);
+                            self.settings.trigger_level_div = level;
+                            applied.trigger_level_div = level;
+                        }
+                    }
+                }
+                Event::Capture(capture) => {
+                    self.traces = screen::decode(&capture);
+                    self.waiting = false;
+                    self.rate_count += 1;
+                }
+                Event::Waiting => self.waiting = true,
+                Event::AcquireStopped => {
+                    self.mode = AcquireMode::Stop;
+                    self.waiting = false;
+                    if let Some(sent) = &mut self.sent_acquire {
+                        sent.mode = AcquireMode::Stop;
+                    }
+                }
+                Event::Error(message) => {
+                    if self.link == Link::Connecting {
+                        self.link = Link::Disconnected;
+                    }
+                    self.error = Some(message);
+                }
+            }
+        }
+
+        let elapsed = self.rate_since.elapsed().as_secs_f32();
+        if elapsed >= 1.0 {
+            self.rate = self.rate_count as f32 / elapsed;
+            self.rate_count = 0;
+            self.rate_since = Instant::now();
+        }
+    }
+
+    /// Sends whatever changed in the UI to the device.
+    fn sync(&mut self) {
+        if !self.connected() {
+            return;
+        }
+
+        let actions = self.settings.diff(self.applied.as_ref());
+        if !actions.is_empty() {
+            self.device.send(Command::Apply(actions));
+            self.applied = Some(self.settings.clone());
+        }
+
+        let dmm = (self.settings.function == DeviceFunction::DMM).then_some(self.dmm_mode);
+        if self.sent_dmm != dmm {
+            self.device.send(Command::Dmm(dmm));
+            self.sent_dmm = dmm;
+            self.dmm_mode_changed = Instant::now();
+            self.dmm_stats = DmmStats::default();
+            self.dmm_reading = None;
+        }
+
+        // The scope only captures while it is the scope.
+        if self.settings.function != DeviceFunction::Scope {
+            self.mode = AcquireMode::Stop;
+        }
+        let acquire = Acquire {
+            mode: self.mode,
+            channels: self.settings.enabled_channels(),
+            samples: self.window_divs * SAMPLES_PER_DIV,
+        };
+        if self.sent_acquire.as_ref() != Some(&acquire) {
+            self.device.send(Command::Acquire(acquire.clone()));
+            self.sent_acquire = Some(acquire);
+        }
+    }
+
+    // ------------------------------------------------------------------ UI
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            match &self.link {
+                Link::Disconnected => {
+                    if ui.button("Connect").clicked() {
+                        self.connect();
+                    }
+                    ui.colored_label(IDLE_COLOR, "Not connected");
+                }
+                Link::Connecting => {
+                    ui.add_enabled(false, egui::Button::new("Connect"));
+                    ui.spinner();
+                }
+                Link::Connected(info) => {
+                    let info = info.clone();
+                    if ui.button("Disconnect").clicked() {
+                        self.disconnect();
+                    }
+                    ui.colored_label(OK_COLOR, info);
+                }
+            }
+
+            ui.separator();
+
+            for (function, label) in [
+                (DeviceFunction::Scope, "Scope"),
+                (DeviceFunction::DMM, "Multimeter"),
+                (DeviceFunction::AWG, "Generator"),
+            ] {
+                ui.selectable_value(&mut self.settings.function, function, label);
+            }
+
+            ui.separator();
+
+            let can_acquire = self.connected()
+                && self.settings.function == DeviceFunction::Scope
+                && !self.settings.enabled_channels().is_empty();
+            ui.add_enabled_ui(can_acquire, |ui| {
+                let running = self.mode == AcquireMode::Run;
+                let label = if running { "Stop" } else { "Run" };
+                if ui
+                    .add_sized([64.0, 0.0], egui::Button::new(label).selected(running))
+                    .clicked()
+                {
+                    self.mode = if running {
+                        AcquireMode::Stop
+                    } else {
+                        AcquireMode::Run
+                    };
+                }
+                if ui
+                    .add_enabled(!running, egui::Button::new("Single"))
+                    .clicked()
+                {
+                    // Make sure the request is seen as a new one.
+                    self.sent_acquire = None;
+                    self.mode = AcquireMode::Single;
+                }
+            });
+
+            ui.separator();
+            ui.label("Window");
+            egui::ComboBox::from_id_salt("window")
+                .width(70.0)
+                .selected_text(format!("{} div", self.window_divs))
+                .show_ui(ui, |ui| {
+                    for choice in WINDOW_CHOICES {
+                        ui.selectable_value(
+                            &mut self.window_divs,
+                            choice,
+                            format!("{} div", choice),
+                        );
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "How much to capture around the trigger point. \
+                     The device is slow to send data: a narrower window updates faster.",
+                );
+
+            if self.mode == AcquireMode::Run {
+                ui.separator();
+                ui.label(format!("{:.1} captures/s", self.rate));
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| match &self.error {
+            Some(message) => {
+                ui.colored_label(ERROR_COLOR, format!("Error: {}", message));
+                if ui.small_button("Dismiss").clicked() {
+                    self.error = None;
+                }
+            }
+            None => {
+                ui.weak(match self.link {
+                    Link::Connected(_) => "Ready",
+                    _ => "Connect a Hantek 2xx2 handheld oscilloscope over USB and press Connect",
+                });
+            }
+        });
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for idx in 0..NUM_CHANNELS {
+                self.channel_controls(ui, idx);
+            }
+            self.horizontal_controls(ui);
+            self.trigger_controls(ui);
+            self.awg_controls(ui);
+        });
+    }
+
+    fn channel_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let color = CHANNEL_COLORS[idx];
+        let channel = &mut self.settings.channels[idx];
+        section(
+            ui,
+            &format!("Channel {}", idx + 1),
+            Some(color),
+            true,
+            |ui| {
+                ui.checkbox(&mut channel.enabled, "Enabled");
+                ui.add_enabled_ui(channel.enabled, |ui| {
+                    grid(ui, ("channel", idx), |ui| {
+                        ui.label("Scale");
+                        stepper(
+                            ui,
+                            ("scale", idx),
+                            &mut channel.scale,
+                            Scale::my_iter(),
+                            |v| format!("{}/div", pretty_unit(v)),
+                        );
+                        ui.end_row();
+
+                        ui.label("Position");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut channel.offset_div,
+                                -V_DIVS / 2.0..=V_DIVS / 2.0,
+                            )
+                            .step_by(0.04)
+                            .fixed_decimals(2)
+                            .suffix(" div"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Coupling");
+                        ui.horizontal(|ui| {
+                            for option in Coupling::my_iter() {
+                                let text = option.to_string();
+                                ui.selectable_value(&mut channel.coupling, option, text);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Probe");
+                        ui.horizontal(|ui| {
+                            for option in Probe::my_iter() {
+                                let text = option.to_string().to_lowercase();
+                                ui.selectable_value(&mut channel.probe, option, text);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Bandwidth");
+                        ui.checkbox(&mut channel.bw_limit, "Limit");
+                        ui.end_row();
+                    });
+                });
+            },
+        );
+    }
+
+    fn horizontal_controls(&mut self, ui: &mut egui::Ui) {
+        let settings = &mut self.settings;
+        section(ui, "Horizontal", None, true, |ui| {
+            grid(ui, "horizontal", |ui| {
+                ui.label("Time base");
+                stepper(
+                    ui,
+                    "time_scale",
+                    &mut settings.time_scale,
+                    TimeScale::my_iter(),
+                    |v| format!("{}/div", pretty_unit(v)),
+                );
+                ui.end_row();
+
+                ui.label("Position");
+                ui.add(
+                    egui::Slider::new(&mut settings.time_offset_div, -H_DIVS / 2.0..=H_DIVS / 2.0)
+                        .step_by(0.04)
+                        .fixed_decimals(2)
+                        .suffix(" div"),
+                );
+                ui.end_row();
+            });
+        });
+    }
+
+    fn trigger_controls(&mut self, ui: &mut egui::Ui) {
+        let settings = &mut self.settings;
+        section(ui, "Trigger", None, true, |ui| {
+            grid(ui, "trigger", |ui| {
+                ui.label("Source");
+                ui.horizontal(|ui| {
+                    for ch in 1..=NUM_CHANNELS {
+                        let text = RichText::new(format!("CH{}", ch)).color(CHANNEL_COLORS[ch - 1]);
+                        ui.selectable_value(&mut settings.trigger_source, ch, text);
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Mode");
+                ui.horizontal(|ui| {
+                    for option in TriggerMode::my_iter() {
+                        let text = option.to_string();
+                        ui.selectable_value(&mut settings.trigger_mode, option, text);
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Slope");
+                ui.horizontal(|ui| {
+                    for option in TriggerSlope::my_iter() {
+                        let text = option.to_string();
+                        ui.selectable_value(&mut settings.trigger_slope, option, text);
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Level");
+                ui.add(
+                    egui::Slider::new(
+                        &mut settings.trigger_level_div,
+                        -V_DIVS / 2.0..=V_DIVS / 2.0,
+                    )
+                    .step_by(0.04)
+                    .fixed_decimals(2)
+                    .suffix(" div"),
+                );
+                ui.end_row();
+            });
+        });
+    }
+
+    fn awg_controls(&mut self, ui: &mut egui::Ui) {
+        let connected = self.connected();
+        let awg = &mut self.awg;
+        let mut commands = Vec::new();
+        section(ui, "Signal generator", None, false, |ui| {
+            ui.weak("Only on models with a generator (2D42, 2D72).");
+            grid(ui, "awg", |ui| {
+                ui.label("Waveform");
+                egui::ComboBox::from_id_salt("awg_type")
+                    .selected_text(awg.waveform.to_string())
+                    .show_ui(ui, |ui| {
+                        for option in AwgType::my_iter() {
+                            let text = option.to_string();
+                            ui.selectable_value(&mut awg.waveform, option, text);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Frequency");
+                ui.add(
+                    egui::DragValue::new(&mut awg.frequency_hz)
+                        .range(1.0..=25_000_000.0)
+                        .speed(10.0)
+                        .suffix(" Hz"),
+                );
+                ui.end_row();
+
+                ui.label("Amplitude");
+                ui.add(
+                    egui::DragValue::new(&mut awg.amplitude_v)
+                        .range(0.0..=5.0)
+                        .speed(0.01)
+                        .suffix(" V"),
+                );
+                ui.end_row();
+
+                ui.label("Offset");
+                ui.add(
+                    egui::DragValue::new(&mut awg.offset_v)
+                        .range(-5.0..=5.0)
+                        .speed(0.01)
+                        .suffix(" V"),
+                );
+                ui.end_row();
+
+                fn duty(value: &mut f32) -> egui::Slider<'_> {
+                    egui::Slider::new(value, 0.0..=1.0).fixed_decimals(2)
+                }
+                match awg.waveform {
+                    AwgType::Square => {
+                        ui.label("Duty");
+                        ui.add(duty(&mut awg.duty_square));
+                        ui.end_row();
+                    }
+                    AwgType::Ramp => {
+                        ui.label("Duty");
+                        ui.add(duty(&mut awg.duty_ramp));
+                        ui.end_row();
+                    }
+                    AwgType::Trap => {
+                        ui.label("High");
+                        ui.add(duty(&mut awg.trap_high));
+                        ui.end_row();
+                        ui.label("Low");
+                        ui.add(duty(&mut awg.trap_low));
+                        ui.end_row();
+                        ui.label("Rise");
+                        ui.add(duty(&mut awg.trap_rise));
+                        ui.end_row();
+                    }
+                    _ => {}
+                }
+            });
+
+            ui.add_enabled_ui(connected, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        commands.push(Command::Apply(awg.actions()));
+                    }
+                    if ui.button("Start").clicked() {
+                        let mut actions = awg.actions();
+                        actions.push(Box::new(|d| d.awg_start()));
+                        commands.push(Command::Apply(actions));
+                    }
+                    if ui.button("Stop").clicked() {
+                        commands.push(Command::Apply(vec![Box::new(|d| d.awg_stop())]));
+                    }
+                });
+            });
+        });
+        for command in commands {
+            self.device.send(command);
+        }
+    }
+
+    fn scope(&mut self, ui: &mut egui::Ui) {
+        let settings = &self.settings;
+
+        let mut caption = String::new();
+        for (idx, channel) in settings.channels.iter().enumerate() {
+            if channel.enabled {
+                caption += &format!("CH{} {}/div    ", idx + 1, pretty_unit(&channel.scale));
+            }
+        }
+        caption += &format!("H {}/div", pretty_unit(&settings.time_scale));
+
+        let (state, state_color) = match (&self.link, self.mode, self.waiting) {
+            (Link::Connected(_), AcquireMode::Stop, _) => ("STOP", ERROR_COLOR),
+            (Link::Connected(_), _, true) => ("WAIT", WARN_COLOR),
+            (Link::Connected(_), _, false) => ("RUN", OK_COLOR),
+            _ => ("OFFLINE", IDLE_COLOR),
+        };
+
+        let offsets: Vec<Marker> = settings
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, channel)| channel.enabled)
+            .map(|(idx, channel)| Marker {
+                channel: idx + 1,
+                div: channel.offset_div,
+            })
+            .collect();
+
+        // Show as many divisions as the data on screen covers.
+        let h_divs = match self.traces.first() {
+            Some(trace) if !trace.divs.is_empty() => trace.divs.len() / SAMPLES_PER_DIV,
+            _ => self.window_divs,
+        };
+
+        let readout_height = 24.0 * self.traces.len().max(1) as f32;
+        let mut size = ui.available_size();
+        size.y = (size.y - readout_height).max(100.0);
+
+        screen::show(
+            ui,
+            size,
+            &ScreenInfo {
+                traces: &self.traces,
+                h_divs,
+                offsets: &offsets,
+                trigger: Some(Marker {
+                    channel: settings.trigger_source,
+                    div: settings.trigger_level_div,
+                }),
+                caption: &caption,
+                state,
+                state_color,
+            },
+        );
+
+        self.readout(ui);
+    }
+
+    fn dmm_view(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            for mode in DmmMode::my_iter() {
+                ui.selectable_value(&mut self.dmm_mode, mode, dmm_mode_label(mode));
+            }
+        });
+
+        let (digits, unit, kind) = match &self.dmm_reading {
+            Some(reading) if reading.is_overload() => {
+                ("OL".to_string(), reading.unit_string(), reading.ac)
+            }
+            Some(reading) => (reading.digits_string(), reading.unit_string(), reading.ac),
+            None => ("----".to_string(), String::new(), None),
+        };
+        let color = if self.dmm_reading.is_some() {
+            CHANNEL_COLORS[0]
+        } else {
+            IDLE_COLOR
+        };
+
+        ui.add_space((ui.available_height() * 0.22).max(16.0));
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(dmm_mode_label(self.dmm_mode))
+                    .size(20.0)
+                    .weak(),
+            );
+            ui.label(
+                RichText::new(format!("{} {}", digits, unit).trim().to_string())
+                    .monospace()
+                    .size(96.0)
+                    .color(color),
+            );
+            ui.label(
+                RichText::new(match kind {
+                    Some(true) => "AC",
+                    Some(false) => "DC",
+                    None => " ",
+                })
+                .size(20.0)
+                .color(color),
+            );
+
+            ui.add_space(24.0);
+            let stats = &self.dmm_stats;
+            let unit = self
+                .dmm_reading
+                .as_ref()
+                .map_or("", |reading| reading.unit.symbol());
+            let text = if stats.count == 0 {
+                "No readings yet".to_string()
+            } else {
+                format!(
+                    "Min {}     Max {}     Average {}     ({} readings)",
+                    format_si(stats.min, unit),
+                    format_si(stats.max, unit),
+                    format_si(stats.sum / stats.count as f64, unit),
+                    stats.count,
+                )
+            };
+            ui.label(text);
+            if ui.button("Reset").clicked() {
+                self.dmm_stats = DmmStats::default();
+            }
+            if !self.connected() {
+                ui.add_space(12.0);
+                ui.weak("Not connected");
+            }
+        });
+    }
+
+    /// Simple measurements of what is on screen.
+    fn readout(&self, ui: &mut egui::Ui) {
+        if self.traces.is_empty() {
+            ui.weak("No data captured yet.");
+            return;
+        }
+        for trace in &self.traces {
+            let Some((min, max, mean)) = trace.min_max_mean() else {
+                continue;
+            };
+            let channel = &self.settings.channels[trace.channel - 1];
+            let volts_per_div = scale_volts(&channel.scale) * probe_factor(&channel.probe);
+            let volts = |div: f32| (div - channel.offset_div) * volts_per_div;
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    CHANNEL_COLORS[trace.channel - 1],
+                    RichText::new(format!("CH{}", trace.channel)).strong(),
+                );
+                ui.label(format!("Vpp {}", format_volts((max - min) * volts_per_div)));
+                ui.separator();
+                ui.label(format!("Mean {}", format_volts(volts(mean))));
+                ui.separator();
+                ui.label(format!("Min {}", format_volts(volts(min))));
+                ui.separator();
+                ui.label(format!("Max {}", format_volts(volts(max))));
+            });
+        }
+    }
+}
+
+impl eframe::App for HantekerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_events();
+
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.toolbar(ui);
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.add_space(2.0);
+            self.status_bar(ui);
+            ui.add_space(2.0);
+        });
+        // These are all for the scope and the generator.
+        if self.settings.function != DeviceFunction::DMM {
+            egui::Panel::right("controls")
+                .resizable(false)
+                .exact_size(300.0)
+                .show(ui, |ui| self.controls(ui));
+        }
+        egui::CentralPanel::default().show(ui, |ui| match self.settings.function {
+            DeviceFunction::DMM => self.dmm_view(ui),
+            _ => self.scope(ui),
+        });
+
+        self.sync();
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn dmm_mode_label(mode: DmmMode) -> &'static str {
+    match mode {
+        DmmMode::AcA => "AC A",
+        DmmMode::DcA => "DC A",
+        DmmMode::AcMa => "AC mA",
+        DmmMode::DcMa => "DC mA",
+        DmmMode::DcMv => "DC mV",
+        DmmMode::DcV => "DC V",
+        DmmMode::AcV => "AC V",
+        DmmMode::Capacitance => "Capacitance",
+        DmmMode::Resistance => "Resistance",
+        DmmMode::Continuity => "Continuity",
+        DmmMode::Diode => "Diode",
+    }
+}
+
+/// Formats a value in a base unit with a fitting prefix: `0.0123` V as
+/// `12.30 mV`.
+fn format_si(value: f64, unit: &str) -> String {
+    const PREFIXES: [(f64, &str); 6] = [
+        (1e6, "M"),
+        (1e3, "k"),
+        (1.0, ""),
+        (1e-3, "m"),
+        (1e-6, "µ"),
+        (1e-9, "n"),
+    ];
+    let abs = value.abs();
+    let (factor, prefix) = PREFIXES
+        .iter()
+        .find(|(factor, _)| abs >= *factor)
+        .copied()
+        .unwrap_or(if abs == 0.0 { (1.0, "") } else { (1e-9, "n") });
+    let scaled = value / factor;
+    let decimals = if scaled.abs() >= 100.0 {
+        1
+    } else if scaled.abs() >= 10.0 {
+        2
+    } else {
+        3
+    };
+    format!("{:.*} {}{}", decimals, scaled, prefix, unit)
+}
+
+fn section(
+    ui: &mut egui::Ui,
+    title: &str,
+    color: Option<Color32>,
+    open: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let mut text = RichText::new(title).strong();
+    if let Some(color) = color {
+        text = text.color(color);
+    }
+    egui::CollapsingHeader::new(text)
+        .id_salt(title)
+        .default_open(open)
+        .show(ui, contents);
+}
+
+fn grid(ui: &mut egui::Ui, id: impl egui::AsIdSalt, contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, contents);
+}
+
+/// A combo box with buttons to go to the previous and next value, for
+/// settings that are a ladder of values.
+fn stepper<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    id: impl egui::AsIdSalt,
+    value: &mut T,
+    options: impl Iterator<Item = T>,
+    label: impl Fn(&T) -> String,
+) {
+    let options: Vec<T> = options.collect();
+    let position = options.iter().position(|option| option == value);
+
+    ui.horizontal(|ui| {
+        let previous = position.and_then(|p| p.checked_sub(1));
+        if ui
+            .add_enabled(previous.is_some(), egui::Button::new("-"))
+            .clicked()
+        {
+            *value = options[previous.unwrap()].clone();
+        }
+
+        egui::ComboBox::from_id_salt(id)
+            .width(110.0)
+            .selected_text(label(value))
+            .show_ui(ui, |ui| {
+                for option in &options {
+                    ui.selectable_value(value, option.clone(), label(option));
+                }
+            });
+
+        let next = position.map(|p| p + 1).filter(|&p| p < options.len());
+        if ui
+            .add_enabled(next.is_some(), egui::Button::new("+"))
+            .clicked()
+        {
+            *value = options[next.unwrap()].clone();
+        }
+    });
+}

@@ -1,0 +1,469 @@
+//! Worker thread owning the USB device, so that the UI never blocks on USB.
+
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use hanteker_lib::device::cfg::{DeviceFunction, DmmMode};
+use hanteker_lib::device::usb::HantekUsbError;
+use hanteker_lib::models::hantek2d42::{DmmReading, Hantek2D42, Hantek2D42Error, RawScopeSettings};
+use log::{debug, warn};
+
+use crate::settings::Action;
+
+const USB_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Pause between attempts while the device has nothing captured.
+const WAIT_DELAY: Duration = Duration::from_millis(30);
+/// Pause between multimeter readings; the meter itself updates a few times
+/// per second.
+const DMM_POLL: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AcquireMode {
+    Stop,
+    Run,
+    Single,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Acquire {
+    pub mode: AcquireMode,
+    /// 1-based channel numbers.
+    pub channels: Vec<usize>,
+    /// Samples per channel.
+    pub samples: usize,
+}
+
+pub enum Command {
+    Connect,
+    Disconnect,
+    Apply(Vec<Action>),
+    Acquire(Acquire),
+    /// Set the multimeter mode and keep reading the multimeter, or stop
+    /// reading it.
+    Dmm(Option<DmmMode>),
+}
+
+pub struct Capture {
+    /// 1-based channel numbers the data was captured for.
+    pub channels: Vec<usize>,
+    /// Raw bytes, as returned by the device.
+    pub data: Vec<u8>,
+}
+
+pub enum Event {
+    /// Device name and, if they could be read, its current scope settings.
+    Connected(String, Option<RawScopeSettings>),
+    Disconnected,
+    /// Settings read back after changing some: the device adjusts related
+    /// ones on its own.
+    Settings(RawScopeSettings),
+    Capture(Capture),
+    Dmm(DmmReading),
+    /// Acquisition is running but the device did not deliver data in time,
+    /// e.g. it is waiting for a trigger.
+    Waiting,
+    /// Acquisition has ended: after a single capture, or because of an error.
+    AcquireStopped,
+    Error(String),
+}
+
+pub struct DeviceHandle {
+    tx: Sender<Command>,
+    rx: Receiver<Event>,
+}
+
+impl DeviceHandle {
+    pub fn spawn(ctx: egui::Context) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("hantek-usb".to_string())
+            .spawn(move || Worker::new(cmd_rx, event_tx, ctx).run())
+            .expect("failed to spawn the device thread");
+        Self {
+            tx: cmd_tx,
+            rx: event_rx,
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        if self.tx.send(command).is_err() {
+            warn!("device thread is gone");
+        }
+    }
+
+    pub fn poll(&self) -> impl Iterator<Item = Event> + '_ {
+        self.rx.try_iter()
+    }
+}
+
+struct Worker {
+    rx: Receiver<Command>,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+    usb: Option<rusb::Context>,
+    device: Option<Hantek2D42>,
+    acquire: Acquire,
+    /// Settings were changed and not read back yet.
+    readback_pending: bool,
+    /// Whether the scope itself was running before acquisition began.
+    was_running: bool,
+    /// Keep reading the multimeter.
+    dmm: bool,
+    /// The last multimeter read failed: say so once, not five times a second.
+    dmm_failing: bool,
+}
+
+fn is_timeout(error: &Hantek2D42Error) -> bool {
+    matches!(
+        error,
+        Hantek2D42Error::HantekUsbError {
+            error: HantekUsbError::ReadError {
+                error: rusb::Error::Timeout
+            },
+            ..
+        }
+    )
+}
+
+fn is_device_gone(error: &Hantek2D42Error) -> bool {
+    use HantekUsbError::{ReadError, WriteError};
+    matches!(
+        error,
+        Hantek2D42Error::HantekUsbError {
+            error: ReadError {
+                error: rusb::Error::NoDevice | rusb::Error::Io
+            } | WriteError {
+                error: rusb::Error::NoDevice | rusb::Error::Io
+            },
+            ..
+        }
+    )
+}
+
+fn describe(error: &Hantek2D42Error) -> String {
+    match error {
+        Hantek2D42Error::HantekUsbError {
+            error,
+            failed_action,
+        } => {
+            let cause = match error {
+                HantekUsbError::ReadError { error }
+                | HantekUsbError::WriteError { error }
+                | HantekUsbError::UsbInterfaceReleaseError { error }
+                | HantekUsbError::ManufacturerReadUsbError { error }
+                | HantekUsbError::ProductReadUsbError { error }
+                | HantekUsbError::ReadLanguagesError { error }
+                | HantekUsbError::GetUsbDevicesError { error }
+                | HantekUsbError::OpenUsbDeviceError { error }
+                | HantekUsbError::GetConfigError { error } => format!(": {}", error),
+                _ => String::new(),
+            };
+            format!("{}: {}{}", failed_action, error, cause)
+        }
+        other => other.to_string(),
+    }
+}
+
+impl Worker {
+    fn new(rx: Receiver<Command>, tx: Sender<Event>, ctx: egui::Context) -> Self {
+        Self {
+            rx,
+            tx,
+            ctx,
+            usb: None,
+            device: None,
+            acquire: Acquire {
+                mode: AcquireMode::Stop,
+                channels: Vec::new(),
+                samples: 0,
+            },
+            readback_pending: false,
+            was_running: true,
+            dmm: false,
+            dmm_failing: false,
+        }
+    }
+
+    fn emit(&self, event: Event) {
+        // If the UI is gone the next recv() ends the thread.
+        let _ = self.tx.send(event);
+        self.ctx.request_repaint();
+    }
+
+    fn acquiring(&self) -> bool {
+        self.device.is_some() && self.acquire.mode != AcquireMode::Stop
+    }
+
+    fn run(mut self) {
+        loop {
+            // Idle: block until told what to do. Acquiring: only pick up what
+            // is already queued, then go on capturing.
+            let command = if self.acquiring() || self.readback_pending {
+                match self.rx.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            } else if self.dmm && self.device.is_some() {
+                match self.rx.recv_timeout(DMM_POLL) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match self.rx.recv() {
+                    Ok(command) => Some(command),
+                    Err(_) => break,
+                }
+            };
+
+            match command {
+                Some(command) => self.handle(command),
+                // Once per burst of changes, not once per change.
+                None if self.readback_pending => self.readback(),
+                None if self.acquiring() => self.capture(),
+                None => self.read_dmm(),
+            }
+        }
+        self.disconnect();
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Connect => {
+                self.disconnect();
+                match self.connect() {
+                    Ok((info, settings)) => self.emit(Event::Connected(info, settings)),
+                    Err(message) => self.emit(Event::Error(message)),
+                }
+            }
+            Command::Disconnect => {
+                self.disconnect();
+                self.emit(Event::Disconnected);
+            }
+            Command::Apply(actions) => {
+                self.apply(actions);
+                self.readback_pending = self.device.is_some();
+            }
+            Command::Dmm(mode) => {
+                self.dmm = mode.is_some();
+                self.dmm_failing = false;
+                if let (Some(mode), Some(device)) = (mode, self.device.as_mut()) {
+                    if let Err(error) = device.set_dmm_mode(mode) {
+                        self.fail(error);
+                    }
+                }
+            }
+            Command::Acquire(acquire) => {
+                debug!("acquire: {:?}", acquire);
+                let was = self.acquire.mode;
+                self.acquire = acquire;
+                let result = match (was, self.acquire.mode) {
+                    (AcquireMode::Stop, AcquireMode::Run | AcquireMode::Single) => {
+                        self.begin_acquiring()
+                    }
+                    (AcquireMode::Run | AcquireMode::Single, AcquireMode::Stop) => {
+                        self.end_acquiring()
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(error) = result {
+                    self.fail(error);
+                }
+            }
+        }
+    }
+
+    /// Makes sure the scope is running, remembering whether it was.
+    fn begin_acquiring(&mut self) -> Result<(), Hantek2D42Error> {
+        let Some(device) = self.device.as_mut() else {
+            return Ok(());
+        };
+        // If the device does not say, take it to have been running: leaving
+        // it running by mistake is the lesser surprise.
+        let running = device
+            .read_scope_settings()
+            .map_or(true, |settings| settings.running);
+        self.was_running = running;
+        if running {
+            Ok(())
+        } else {
+            device.start()
+        }
+    }
+
+    /// Leaves the scope the way it was before acquiring: running or stopped.
+    fn end_acquiring(&mut self) -> Result<(), Hantek2D42Error> {
+        let Some(device) = self.device.as_mut() else {
+            return Ok(());
+        };
+        debug!("leaving the scope running: {}", self.was_running);
+        if self.was_running {
+            device.start()
+        } else {
+            device.stop()
+        }
+    }
+
+    fn connect(&mut self) -> Result<(String, Option<RawScopeSettings>), String> {
+        if self.usb.is_none() {
+            let usb = rusb::Context::new().map_err(|e| format!("can not initialise USB: {}", e))?;
+            self.usb = Some(usb);
+        }
+        let usb = self.usb.as_ref().unwrap();
+
+        let mut device = Hantek2D42::open(usb, USB_TIMEOUT).map_err(|e| describe(&e))?;
+        device
+            .usb
+            .claim()
+            .map_err(|e| format!("can not claim the device: {}", e))?;
+
+        let info = format!(
+            "{} {}",
+            device
+                .usb
+                .get_manufacturer()
+                .unwrap_or_else(|_| "Hantek".to_string()),
+            device.usb.get_product().unwrap_or_default(),
+        );
+
+        // The steps below start the scope, the device does that after every
+        // capture. Find out first whether it was stopped, to stop it again.
+        let was_running = device
+            .read_scope_settings()
+            .map_or(true, |settings| settings.running);
+
+        // An earlier program may have left a capture half read.
+        device.reset_capture_state().map_err(|e| describe(&e))?;
+        device
+            .set_device_function(DeviceFunction::Scope)
+            .map_err(|e| describe(&e))?;
+        if !was_running {
+            device.stop().map_err(|e| describe(&e))?;
+        }
+        let settings = match device.read_scope_settings() {
+            Ok(settings) => Some(settings),
+            Err(error) => {
+                warn!("can not read the device settings: {}", describe(&error));
+                None
+            }
+        };
+
+        self.device = Some(device);
+        Ok((info.trim().to_string(), settings))
+    }
+
+    fn readback(&mut self) {
+        self.readback_pending = false;
+        let Some(device) = self.device.as_mut() else {
+            return;
+        };
+        match device.read_scope_settings() {
+            Ok(settings) => self.emit(Event::Settings(settings)),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn read_dmm(&mut self) {
+        let Some(device) = self.device.as_mut() else {
+            return;
+        };
+        match device.read_dmm() {
+            Ok(reading) => {
+                self.dmm_failing = false;
+                self.emit(Event::Dmm(reading));
+            }
+            Err(error) if is_device_gone(&error) => self.fail(error),
+            Err(error) => {
+                debug!("multimeter read failed: {}", describe(&error));
+                if !self.dmm_failing {
+                    self.dmm_failing = true;
+                    self.emit(Event::Error(describe(&error)));
+                }
+            }
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.dmm = false;
+        self.readback_pending = false;
+        if self.acquire.mode != AcquireMode::Stop {
+            if let Err(error) = self.end_acquiring() {
+                debug!("can not restore the scope: {}", describe(&error));
+            }
+        }
+        self.acquire.mode = AcquireMode::Stop;
+        if let Some(mut device) = self.device.take() {
+            if let Err(error) = device.usb.release() {
+                debug!("release failed: {}", error);
+            }
+        }
+    }
+
+    fn apply(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            let Some(device) = self.device.as_mut() else {
+                return;
+            };
+            if let Err(error) = action(device) {
+                self.fail(error);
+                return;
+            }
+        }
+    }
+
+    /// Reports an error; drops the device if it has gone away.
+    fn fail(&mut self, error: Hantek2D42Error) {
+        let was_acquiring = self.acquiring();
+        self.acquire.mode = AcquireMode::Stop;
+        self.emit(Event::Error(describe(&error)));
+        if is_device_gone(&error) {
+            self.device = None;
+            self.emit(Event::Disconnected);
+        } else if was_acquiring {
+            self.emit(Event::AcquireStopped);
+        }
+    }
+
+    fn capture(&mut self) {
+        let Some(device) = self.device.as_mut() else {
+            return;
+        };
+
+        let total = self.acquire.channels.len() * self.acquire.samples;
+        if total == 0 {
+            self.acquire.mode = AcquireMode::Stop;
+            self.emit(Event::Error("no channel enabled".to_string()));
+            self.emit(Event::AcquireStopped);
+            return;
+        }
+
+        let started = Instant::now();
+        let result = device.try_capture(total);
+        debug!("capture of {} bytes took {:?}", total, started.elapsed());
+        match result {
+            Ok(None) => {
+                self.emit(Event::Waiting);
+                thread::sleep(WAIT_DELAY);
+            }
+            Ok(Some(data)) => {
+                self.emit(Event::Capture(Capture {
+                    channels: self.acquire.channels.clone(),
+                    data,
+                }));
+                if self.acquire.mode == AcquireMode::Single {
+                    self.acquire.mode = AcquireMode::Stop;
+                    self.emit(Event::AcquireStopped);
+                    if let Err(error) = self.end_acquiring() {
+                        self.fail(error);
+                    }
+                }
+            }
+            Err(error) if is_timeout(&error) => self.emit(Event::Waiting),
+            Err(error) => self.fail(error),
+        }
+    }
+}
