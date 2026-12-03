@@ -4,11 +4,11 @@ use eframe::egui::{self, Color32, RichText};
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::DmmReading;
+use hanteker_lib::models::hantek2d42::{DmmReading, AWG_MAX_LEVEL};
 
 use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
 use crate::measure;
-use crate::screen::{self, Marker, ScreenInfo, Trace, CHANNEL_COLORS};
+use crate::screen::{self, Marker, ScreenInfo, Trace, Waveform, CHANNEL_COLORS};
 use crate::settings::{
     format_volts, pretty_unit, probe_factor, scale_volts, time_scale_secs, AwgSettings, Settings,
     H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, V_DIVS,
@@ -61,6 +61,12 @@ pub struct HantekerApp {
     /// What the device has been told so far.
     applied: Option<Settings>,
     awg: AwgSettings,
+    /// What the device has been told so far, once it has told what it is set
+    /// to: nothing is sent before.
+    awg_applied: Option<AwgSettings>,
+    /// Whether the generator was turned on or off here. The device does not
+    /// tell.
+    awg_output: Option<bool>,
 
     mode: AcquireMode,
     sent_acquire: Option<Acquire>,
@@ -105,6 +111,8 @@ impl HantekerApp {
             settings: Settings::default(),
             applied: None,
             awg: AwgSettings::default(),
+            awg_applied: None,
+            awg_output: None,
             mode: AcquireMode::Stop,
             sent_acquire: None,
             waiting: false,
@@ -154,6 +162,8 @@ impl HantekerApp {
                     // Show what the device is set to. If that is not known,
                     // make the device match what is shown instead.
                     self.unavailable.clear();
+                    self.awg_applied = None;
+                    self.awg_output = None;
                     // Connecting switches the device to the scope.
                     self.settings.function = DeviceFunction::Scope;
                     self.applied = raw.map(|raw| {
@@ -199,6 +209,23 @@ impl HantekerApp {
                         self.applied = Some(self.settings.clone());
                     }
                 }
+                Event::Awg(read) => match (read, &self.awg_applied) {
+                    (Some(read), None) => {
+                        self.awg = AwgSettings::from_readback(&read);
+                        self.awg_applied = Some(self.awg.clone());
+                    }
+                    // Not while a change made here is still on its way.
+                    (Some(read), Some(applied)) if *applied == self.awg => {
+                        self.awg.follow(&read);
+                        self.awg_applied = Some(self.awg.clone());
+                    }
+                    // The device does not tell: make it match what is shown.
+                    (None, None) => {
+                        self.device.send(Command::Apply(self.awg.diff(None)));
+                        self.awg_applied = Some(self.awg.clone());
+                    }
+                    _ => {}
+                },
                 Event::FunctionUnavailable(function) => {
                     self.unavailable.push(function.clone());
                     self.error = Some(format!(
@@ -271,6 +298,16 @@ impl HantekerApp {
         }
         if self.applied.as_ref() != Some(&self.settings) {
             self.applied = Some(self.settings.clone());
+        }
+
+        if self.settings.function == DeviceFunction::AWG {
+            if let Some(applied) = &self.awg_applied {
+                let actions = self.awg.diff(Some(applied));
+                if !actions.is_empty() {
+                    self.device.send(Command::Apply(actions));
+                    self.awg_applied = Some(self.awg.clone());
+                }
+            }
         }
 
         // Run is for the function it was pressed in.
@@ -413,7 +450,6 @@ impl HantekerApp {
             }
             self.horizontal_controls(ui);
             self.trigger_controls(ui);
-            self.awg_controls(ui);
         });
     }
 
@@ -552,97 +588,193 @@ impl HantekerApp {
 
     fn awg_controls(&mut self, ui: &mut egui::Ui) {
         let connected = self.connected();
-        let awg = &mut self.awg;
-        let mut commands = Vec::new();
-        section(ui, "Signal generator", None, false, |ui| {
-            ui.weak("Only on models with a generator (2D42, 2D72).");
-            grid(ui, "awg", |ui| {
-                ui.label("Waveform");
-                egui::ComboBox::from_id_salt("awg_type")
-                    .selected_text(awg.waveform.to_string())
-                    .show_ui(ui, |ui| {
-                        for option in AwgType::my_iter() {
-                            let text = option.to_string();
-                            ui.selectable_value(&mut awg.waveform, option, text);
-                        }
-                    });
-                ui.end_row();
+        // Until the device has told its settings there is nothing to change.
+        let known = !connected || self.awg_applied.is_some();
+        let mut output = None;
 
-                ui.label("Frequency");
-                ui.add(
-                    egui::DragValue::new(&mut awg.frequency_hz)
-                        .range(1.0..=25_000_000.0)
-                        .speed(10.0)
-                        .suffix(" Hz"),
-                );
-                ui.end_row();
-
-                ui.label("Amplitude");
-                ui.add(
-                    egui::DragValue::new(&mut awg.amplitude_v)
-                        .range(0.0..=5.0)
-                        .speed(0.01)
-                        .suffix(" V"),
-                );
-                ui.end_row();
-
-                ui.label("Offset");
-                ui.add(
-                    egui::DragValue::new(&mut awg.offset_v)
-                        .range(-5.0..=5.0)
-                        .speed(0.01)
-                        .suffix(" V"),
-                );
-                ui.end_row();
-
-                fn duty(value: &mut f32) -> egui::Slider<'_> {
-                    egui::Slider::new(value, 0.0..=1.0).fixed_decimals(2)
-                }
-                match awg.waveform {
-                    AwgType::Square => {
-                        ui.label("Duty");
-                        ui.add(duty(&mut awg.duty_square));
-                        ui.end_row();
-                    }
-                    AwgType::Ramp => {
-                        ui.label("Duty");
-                        ui.add(duty(&mut awg.duty_ramp));
-                        ui.end_row();
-                    }
-                    AwgType::Trap => {
-                        ui.label("High");
-                        ui.add(duty(&mut awg.trap_high));
-                        ui.end_row();
-                        ui.label("Low");
-                        ui.add(duty(&mut awg.trap_low));
-                        ui.end_row();
-                        ui.label("Rise");
-                        ui.add(duty(&mut awg.trap_rise));
-                        ui.end_row();
-                    }
-                    _ => {}
-                }
-            });
-
+        section(ui, "Output", None, true, |ui| {
             ui.add_enabled_ui(connected, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() {
-                        commands.push(Command::Apply(awg.actions()));
-                    }
-                    if ui.button("Start").clicked() {
-                        let mut actions = awg.actions();
-                        actions.push(Box::new(|d| d.awg_start()));
-                        commands.push(Command::Apply(actions));
-                    }
-                    if ui.button("Stop").clicked() {
-                        commands.push(Command::Apply(vec![Box::new(|d| d.awg_stop())]));
+                    for (on, label) in [(true, "On"), (false, "Off")] {
+                        let selected = self.awg_output == Some(on);
+                        if ui
+                            .add_sized([64.0, 0.0], egui::Button::new(label).selected(selected))
+                            .clicked()
+                        {
+                            output = Some(on);
+                        }
                     }
                 });
             });
+            if connected && self.awg_output.is_none() {
+                ui.weak("The device does not tell whether it is on.");
+            }
         });
-        for command in commands {
-            self.device.send(command);
+
+        let awg = &mut self.awg;
+        section(ui, "Waveform", None, true, |ui| {
+            ui.add_enabled_ui(known, |ui| {
+                grid(ui, "awg", |ui| {
+                    ui.label("Shape");
+                    egui::ComboBox::from_id_salt("awg_type")
+                        .width(150.0)
+                        .selected_text(awg_type_label(&awg.waveform))
+                        .show_ui(ui, |ui| {
+                            for option in AwgType::my_iter() {
+                                let text = awg_type_label(&option);
+                                ui.selectable_value(&mut awg.waveform, option, text);
+                            }
+                        });
+                    ui.end_row();
+
+                    let max = awg.waveform.max_frequency();
+                    ui.label("Frequency");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(awg.frequency_hz >= 10, egui::Button::new("÷10"))
+                            .clicked()
+                        {
+                            awg.frequency_hz /= 10;
+                        }
+                        // A hundredth at a time, whatever the decade.
+                        let speed = (awg.frequency_hz as f64 * 0.01).max(0.2);
+                        ui.add(
+                            egui::DragValue::new(&mut awg.frequency_hz)
+                                .range(1..=max)
+                                .speed(speed)
+                                .suffix(" Hz"),
+                        );
+                        if ui
+                            .add_enabled(awg.frequency_hz < max, egui::Button::new("×10"))
+                            .clicked()
+                        {
+                            awg.frequency_hz = awg.frequency_hz.saturating_mul(10).min(max);
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("");
+                    ui.weak(format!(
+                        "{}, up to {}",
+                        format_si(awg.frequency_hz as f64, "Hz"),
+                        format_si(max as f64, "Hz"),
+                    ));
+                    ui.end_row();
+
+                    // Amplitude and offset share what the output can do.
+                    let room = AWG_MAX_LEVEL - awg.offset_v.abs();
+                    ui.label("Amplitude");
+                    ui.add(
+                        egui::DragValue::new(&mut awg.amplitude_v)
+                            .range(0.0..=room)
+                            .speed(0.01)
+                            .fixed_decimals(3)
+                            .suffix(" V"),
+                    );
+                    ui.end_row();
+
+                    let room = AWG_MAX_LEVEL - awg.amplitude_v;
+                    ui.label("Offset");
+                    ui.add(
+                        egui::DragValue::new(&mut awg.offset_v)
+                            .range(-room..=room)
+                            .speed(0.01)
+                            .fixed_decimals(3)
+                            .suffix(" V"),
+                    );
+                    ui.end_row();
+
+                    fn part(value: &mut u8, max: u8) -> egui::Slider<'_> {
+                        egui::Slider::new(value, 0..=max).suffix(" %")
+                    }
+                    match awg.waveform {
+                        AwgType::Square => {
+                            ui.label("High");
+                            ui.add(part(&mut awg.duty_square, 100));
+                            ui.end_row();
+                        }
+                        AwgType::Ramp => {
+                            ui.label("Rise");
+                            ui.add(part(&mut awg.duty_ramp, 100));
+                            ui.end_row();
+                        }
+                        AwgType::Trap => {
+                            // The parts make up a period.
+                            let (rise, high, fall) = (awg.trap_rise, awg.trap_high, awg.trap_fall);
+                            ui.label("Rise");
+                            ui.add(part(&mut awg.trap_rise, 100 - high - fall));
+                            ui.end_row();
+                            ui.label("High");
+                            ui.add(part(&mut awg.trap_high, 100 - rise - fall));
+                            ui.end_row();
+                            ui.label("Fall");
+                            ui.add(part(&mut awg.trap_fall, 100 - rise - high));
+                            ui.end_row();
+                            ui.label("Low");
+                            ui.label(format!("{} %", awg.trap_low()));
+                            ui.end_row();
+                        }
+                        _ => {}
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.weak(format!(
+                "The output stays within ±{} V: amplitude and offset share that.",
+                AWG_MAX_LEVEL
+            ));
+        });
+        awg.limit();
+
+        if let Some(on) = output {
+            self.awg_output = Some(on);
+            self.device.send(Command::Apply(vec![Box::new(move |d| {
+                if on {
+                    d.awg_start()
+                } else {
+                    d.awg_stop()
+                }
+            })]));
         }
+    }
+
+    /// What the generator is set to put out.
+    fn awg_view(&mut self, ui: &mut egui::Ui) {
+        let awg = &self.awg;
+        let period = 1.0 / awg.frequency_hz.max(1) as f64;
+        let caption = format!(
+            "{}    {}    {} … {}",
+            awg_type_label(&awg.waveform),
+            format_si(awg.frequency_hz as f64, "Hz"),
+            format_volts(awg.offset_v - awg.amplitude_v),
+            format_volts(awg.offset_v + awg.amplitude_v),
+        );
+        let (state, state_color) = match (&self.link, self.awg_output) {
+            (Link::Connected(_), Some(true)) => ("ON", OK_COLOR),
+            (Link::Connected(_), Some(false)) => ("OFF", ERROR_COLOR),
+            (Link::Connected(_), None) => ("", IDLE_COLOR),
+            _ => ("OFFLINE", IDLE_COLOR),
+        };
+        let times = [
+            "0".to_string(),
+            format_si(period, "s"),
+            format_si(2.0 * period, "s"),
+        ];
+        screen::show_waveform(
+            ui,
+            ui.available_size(),
+            &Waveform {
+                shape: &|phase| awg.shape(phase),
+                amplitude: awg.amplitude_v,
+                offset: awg.offset_v,
+                limit: AWG_MAX_LEVEL,
+                times: &times,
+                unknown: "This waveform is stored on the device and not known here.",
+                caption: &caption,
+                state,
+                state_color,
+            },
+        );
     }
 
     /// Says why nothing moves while stopped, and what Run does.
@@ -957,18 +1089,22 @@ impl eframe::App for HantekerApp {
             self.status_bar(ui);
             ui.add_space(2.0);
         });
-        // These are all for the scope and the generator.
+        // The multimeter has its few controls in its view.
         if self.settings.function != DeviceFunction::DMM {
             egui::Panel::right("controls")
                 .resizable(false)
                 .exact_size(300.0)
-                .show(ui, |ui| self.controls(ui));
+                .show(ui, |ui| match self.settings.function {
+                    DeviceFunction::AWG => self.awg_controls(ui),
+                    _ => self.controls(ui),
+                });
         }
         egui::CentralPanel::default().show(ui, |ui| {
             self.stopped_banner(ui);
             match self.settings.function {
                 DeviceFunction::DMM => self.dmm_view(ui),
-                _ => self.scope(ui),
+                DeviceFunction::AWG => self.awg_view(ui),
+                DeviceFunction::Scope => self.scope(ui),
             }
         });
 
@@ -991,6 +1127,19 @@ fn dmm_mode_label(mode: DmmMode) -> &'static str {
         DmmMode::Resistance => "Resistance",
         DmmMode::Continuity => "Continuity",
         DmmMode::Diode => "Diode",
+    }
+}
+
+fn awg_type_label(waveform: &AwgType) -> &'static str {
+    match waveform {
+        AwgType::Square => "Square",
+        AwgType::Ramp => "Ramp",
+        AwgType::Sin => "Sine",
+        AwgType::Trap => "Trapezoid",
+        AwgType::Arb1 => "Arbitrary 1",
+        AwgType::Arb2 => "Arbitrary 2",
+        AwgType::Arb3 => "Arbitrary 3",
+        AwgType::Arb4 => "Arbitrary 4",
     }
 }
 

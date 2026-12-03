@@ -385,6 +385,17 @@ pub enum AwgType {
 }
 
 impl AwgType {
+    /// The highest frequency in Hz the device lets choose for this waveform.
+    /// The lowest is 1 Hz for all of them.
+    pub fn max_frequency(&self) -> u32 {
+        match self {
+            AwgType::Square => 10_000_000,
+            AwgType::Ramp => 1_000_000,
+            AwgType::Trap => 5_000_000,
+            _ => 25_000_000,
+        }
+    }
+
     pub fn my_iter() -> impl Iterator<Item = AwgType> {
         Self::iter()
     }

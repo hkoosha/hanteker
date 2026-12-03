@@ -430,3 +430,146 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAct
 
     action
 }
+
+/// What the generator is set to put out, for [`show_waveform`].
+pub struct Waveform<'a> {
+    /// The level, -1 to 1, at a phase, 0 to 1 of a period. `None` if the
+    /// shape is not known.
+    pub shape: &'a dyn Fn(f32) -> Option<f32>,
+    /// In volts.
+    pub amplitude: f32,
+    /// In volts.
+    pub offset: f32,
+    /// Volts at the top edge; as many below zero at the bottom edge.
+    pub limit: f32,
+    /// Labels of the start and of the end of each period shown.
+    pub times: &'a [String],
+    /// Text in place of the waveform if its shape is not known.
+    pub unknown: &'a str,
+    /// Text in the top left corner.
+    pub caption: &'a str,
+    /// Text in the top right corner.
+    pub state: &'a str,
+    pub state_color: Color32,
+}
+
+/// Paints what the generator is set to: a drawing made here, not a
+/// measurement.
+pub fn show_waveform(ui: &mut egui::Ui, size: egui::Vec2, info: &Waveform) {
+    let (response, painter) = ui.allocate_painter(size, Sense::hover());
+    let outer = response.rect;
+    painter.rect_filled(outer, 4.0, BACKGROUND);
+
+    // Room for the captions on top, the volts on the left, the times below.
+    let rect = Rect::from_min_max(outer.min + vec2(46.0, 22.0), outer.max - vec2(18.0, 22.0));
+    let periods = info.times.len().saturating_sub(1);
+    if rect.width() < 50.0 || rect.height() < 50.0 || periods == 0 || info.limit <= 0.0 {
+        return;
+    }
+    let font = FontId::proportional(13.0);
+    let small = FontId::proportional(11.0);
+    let y_of = |volts: f32| rect.center().y - volts / info.limit * rect.height() / 2.0;
+
+    // A line every half volt, a label every volt.
+    let grid = Stroke::new(1.0, GRID);
+    let axis = Stroke::new(1.0, AXIS);
+    let steps = (info.limit * 2.0).floor() as i32;
+    for step in -steps..=steps {
+        let volts = step as f32 / 2.0;
+        let y = y_of(volts);
+        painter.hline(rect.x_range(), y, if step == 0 { axis } else { grid });
+        if step % 2 == 0 {
+            painter.text(
+                pos2(rect.left() - 6.0, y),
+                Align2::RIGHT_CENTER,
+                format!("{} V", volts),
+                small.clone(),
+                TEXT,
+            );
+        }
+    }
+    // A line every quarter of a period.
+    let period_w = rect.width() / periods as f32;
+    for quarter in 0..=periods * 4 {
+        let x = rect.left() + quarter as f32 * period_w / 4.0;
+        painter.vline(
+            x,
+            rect.y_range(),
+            if quarter % 4 == 0 { axis } else { grid },
+        );
+    }
+    for (idx, time) in info.times.iter().enumerate() {
+        let (x, align) = if idx == 0 {
+            (rect.left(), Align2::LEFT_TOP)
+        } else if idx == periods {
+            (rect.right(), Align2::RIGHT_TOP)
+        } else {
+            (rect.left() + idx as f32 * period_w, Align2::CENTER_TOP)
+        };
+        painter.text(
+            pos2(x, rect.bottom() + 4.0),
+            align,
+            time,
+            small.clone(),
+            TEXT,
+        );
+    }
+    painter.rect_stroke(rect, 0.0, axis, StrokeKind::Inside);
+
+    let color = CHANNEL_COLORS[0];
+    let dashed = |volts: f32, alpha: f32| {
+        let y = y_of(volts);
+        Shape::dashed_line(
+            &[pos2(rect.left(), y), pos2(rect.right(), y)],
+            Stroke::new(1.0, color.gamma_multiply(alpha)),
+            4.0,
+            6.0,
+        )
+    };
+    painter.extend(dashed(info.offset, 0.45));
+
+    if (info.shape)(0.0).is_some() {
+        // Several points per pixel keep the edges of a square wave upright.
+        let points = (rect.width() * 4.0) as usize;
+        let line: Vec<Pos2> = (0..=points)
+            .filter_map(|idx| {
+                let at = idx as f32 / points as f32;
+                let phase = (at * periods as f32).fract();
+                let level = (info.shape)(phase)?;
+                Some(pos2(
+                    rect.left() + at * rect.width(),
+                    y_of(info.offset + info.amplitude * level),
+                ))
+            })
+            .collect();
+        painter
+            .with_clip_rect(rect)
+            .add(Shape::line(line, Stroke::new(1.5, color)));
+    } else {
+        // Only where it stays within is known.
+        painter.extend(dashed(info.offset + info.amplitude, 0.8));
+        painter.extend(dashed(info.offset - info.amplitude, 0.8));
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            info.unknown,
+            font.clone(),
+            TEXT,
+        );
+    }
+
+    painter.text(
+        outer.min + vec2(46.0, 4.0),
+        Align2::LEFT_TOP,
+        info.caption,
+        font.clone(),
+        TEXT,
+    );
+    painter.text(
+        pos2(outer.right() - 18.0, outer.top() + 4.0),
+        Align2::RIGHT_TOP,
+        info.state,
+        font,
+        info.state_color,
+    );
+}
