@@ -1,2 +1,8 @@
 /target
 .idea
+/firmware/build
+# Firmware images and backups: Hantek's, and the unit's own calibration.
+*.bin
+*.dfu
+*.zip
+__pycache__/

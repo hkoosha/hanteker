@@ -53,6 +53,14 @@ A cargo workspace of three crates, edition 2024, all of the same version.
 `hanteker_gui/README.md` tells what the GUI does as its user sees it. Keep it
 true when the behaviour changes.
 
+### firmware
+
+Not a crate: a patch for the device's own firmware, in C, and the Python
+scripts that build it into Hantek's image. `firmware/README.md` has what is
+known of the inside of the firmware, addresses and all, and what the patch
+adds to the protocol. `FIRMWARE.md` tells how firmware is backed up and
+written. Hantek's firmware and what is made of it stay out of the repository.
+
 ## The protocol
 
 A command is 10 bytes: `[0, 0x0A, function low, function high, command,
