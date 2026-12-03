@@ -10,14 +10,14 @@ use hanteker_lib::device::cfg::{
 use hanteker_lib::models::hantek2d42::{AWG_MAX_LEVEL, DmmReading};
 
 use crate::analysis::{self, Math, MathOp, Volts};
-use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
+use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event, TestSignal};
 use crate::export::{self, Saved};
 use crate::measure;
 use crate::screen::{
     self, CHANNEL_COLORS, Graph, GraphLine, MATH_CHANNEL, Marker, ScreenInfo, Trace, Waveform,
 };
 use crate::settings::{
-    AwgSettings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, Settings, V_DIVS, capture_secs,
+    Action, AwgSettings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, Settings, V_DIVS, capture_secs,
     format_volts, format_wait, pretty_unit, probe_factor, samples_per_div, scale_volts,
     time_scale_secs,
 };
@@ -98,6 +98,13 @@ pub struct HantekerApp {
     /// Whether the generator was turned on or off here. The device does not
     /// tell.
     awg_output: Option<bool>,
+    /// Whether the device has a generator, if it tells. One that has none
+    /// puts out a square instead, the test signal.
+    has_generator: Option<bool>,
+    test_signal: TestSignal,
+    /// What the device has been told so far, once it has told what it is set
+    /// to: nothing is sent before.
+    test_signal_applied: Option<TestSignal>,
 
     /// The device is finding its settings by itself and answers nothing
     /// meanwhile.
@@ -206,6 +213,12 @@ impl HantekerApp {
             awg: AwgSettings::default(),
             awg_applied: None,
             awg_output: None,
+            has_generator: None,
+            test_signal: TestSignal {
+                frequency_hz: 1000,
+                duty: 50,
+            },
+            test_signal_applied: None,
             auto_setting: false,
             mode: AcquireMode::Stop,
             sent_acquire: None,
@@ -263,11 +276,16 @@ impl HantekerApp {
         let events: Vec<Event> = self.device.poll().collect();
         for event in events {
             match event {
-                Event::Connected(info, raw) => {
+                Event::Connected(info, raw, has_generator) => {
                     self.link = Link::Connected(info);
                     // Show what the device is set to. If that is not known,
                     // make the device match what is shown instead.
                     self.unavailable.clear();
+                    self.has_generator = has_generator;
+                    self.test_signal_applied = None;
+                    if has_generator == Some(false) {
+                        self.unavailable.push(DeviceFunction::AWG);
+                    }
                     self.awg_applied = None;
                     self.awg_output = None;
                     // Connecting switches the device to the scope.
@@ -280,6 +298,9 @@ impl HantekerApp {
                 }
                 Event::Disconnected => {
                     self.link = Link::Disconnected;
+                    // What this device did not have the next one may.
+                    self.unavailable.clear();
+                    self.has_generator = None;
                     self.auto_setting = false;
                     self.mode = AcquireMode::Stop;
                     self.sent_acquire = None;
@@ -331,6 +352,16 @@ impl HantekerApp {
                     }
                     _ => {}
                 },
+                // Not while a change made here is still on its way.
+                Event::TestSignal(read) => {
+                    if self
+                        .test_signal_applied
+                        .is_none_or(|applied| applied == self.test_signal)
+                    {
+                        self.test_signal = read;
+                        self.test_signal_applied = Some(read);
+                    }
+                }
                 Event::FunctionUnavailable(function) => {
                     self.unavailable.push(function.clone());
                     self.error = Some(format!(
@@ -416,6 +447,25 @@ impl HantekerApp {
                 self.device.send(Command::Apply(actions));
                 self.awg_applied = Some(self.awg.clone());
             }
+        }
+
+        if let Some(applied) = self.test_signal_applied
+            && applied != self.test_signal
+        {
+            let signal = self.test_signal;
+            let mut actions: Vec<Action> = Vec::new();
+            if signal.frequency_hz != applied.frequency_hz {
+                actions.push(Box::new(move |d| {
+                    d.set_awg_frequency(signal.frequency_hz as f32)
+                }));
+            }
+            if signal.duty != applied.duty {
+                actions.push(Box::new(move |d| {
+                    d.set_awg_duty_square(signal.duty as f32 / 100.0)
+                }));
+            }
+            self.device.send(Command::Apply(actions));
+            self.test_signal_applied = Some(signal);
         }
 
         // Run is for the function it was pressed in.
@@ -817,7 +867,38 @@ impl HantekerApp {
             }
             self.horizontal_controls(ui);
             self.trigger_controls(ui);
+            if self.connected() && self.has_generator == Some(false) {
+                self.test_signal_controls(ui);
+            }
         });
+    }
+
+    /// The square that a device without a generator puts out instead.
+    fn test_signal_controls(&mut self, ui: &mut egui::Ui) {
+        // Until the device has told its frequency there is nothing to change.
+        let known = self.test_signal_applied.is_some();
+        let max = AwgType::Square.max_frequency();
+        let signal = &mut self.test_signal;
+        section(ui, "Test signal", None, true, |ui| {
+            ui.add_enabled_ui(known, |ui| {
+                grid(ui, "test_signal", |ui| {
+                    ui.label("Frequency");
+                    frequency_control(ui, &mut signal.frequency_hz, max);
+                    ui.end_row();
+
+                    ui.label("High");
+                    ui.add(egui::Slider::new(&mut signal.duty, 0..=100).suffix(" %"));
+                    ui.end_row();
+                });
+            });
+            ui.add_space(4.0);
+            ui.weak(
+                "The square at the output of the device. 1 kHz, half of it high, when it is \
+                 switched on.",
+            );
+        });
+        signal.frequency_hz = signal.frequency_hz.clamp(1, max);
+        signal.duty = signal.duty.min(100);
     }
 
     fn channel_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
@@ -1000,28 +1081,7 @@ impl HantekerApp {
 
                     let max = awg.waveform.max_frequency();
                     ui.label("Frequency");
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(awg.frequency_hz >= 10, egui::Button::new("÷10"))
-                            .clicked()
-                        {
-                            awg.frequency_hz /= 10;
-                        }
-                        // A hundredth at a time, whatever the decade.
-                        let speed = (awg.frequency_hz as f64 * 0.01).max(0.2);
-                        ui.add(
-                            egui::DragValue::new(&mut awg.frequency_hz)
-                                .range(1..=max)
-                                .speed(speed)
-                                .suffix(" Hz"),
-                        );
-                        if ui
-                            .add_enabled(awg.frequency_hz < max, egui::Button::new("×10"))
-                            .clicked()
-                        {
-                            awg.frequency_hz = awg.frequency_hz.saturating_mul(10).min(max);
-                        }
-                    });
+                    frequency_control(ui, &mut awg.frequency_hz, max);
                     ui.end_row();
 
                     ui.label("");
@@ -1830,6 +1890,33 @@ fn format_math(value: f32, unit: &str) -> String {
         4
     };
     format!("{:.*} {}", decimals, value, unit)
+}
+
+/// A frequency in Hz to drag or type, with buttons to go a decade down or
+/// up, from 1 Hz to `max`.
+fn frequency_control(ui: &mut egui::Ui, frequency: &mut u32, max: u32) {
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(*frequency >= 10, egui::Button::new("÷10"))
+            .clicked()
+        {
+            *frequency /= 10;
+        }
+        // A hundredth at a time, whatever the decade.
+        let speed = (*frequency as f64 * 0.01).max(0.2);
+        ui.add(
+            egui::DragValue::new(frequency)
+                .range(1..=max)
+                .speed(speed)
+                .suffix(" Hz"),
+        );
+        if ui
+            .add_enabled(*frequency < max, egui::Button::new("×10"))
+            .clicked()
+        {
+            *frequency = frequency.saturating_mul(10).min(max);
+        }
+    });
 }
 
 fn section(

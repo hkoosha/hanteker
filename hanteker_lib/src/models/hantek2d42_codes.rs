@@ -163,6 +163,14 @@ pub(crate) const AWG_VAL_TYPE_ARB4: u8 = 0x07;
 pub(crate) const SCREEN_REMOTE: u8 = 0x05;
 /// Read command: the keys pressed since the last time, in remote control.
 pub(crate) const SCREEN_READ_KEYS: u8 = 0x06;
+/// Read command: whether the device has a generator, 1 or 0. The device
+/// finds that out from its hardware when it is switched on. The reply names
+/// its command 3, not 7.
+pub(crate) const SCREEN_READ_HAS_AWG: u8 = 0x07;
+pub(crate) const SCREEN_REPLY_HAS_AWG: u8 = 0x03;
+/// Read command: the serial number, 32 bytes of text filled up with zeros,
+/// and a few bytes after them that mean nothing.
+pub(crate) const SCREEN_READ_SERIAL: u8 = 0x09;
 
 pub(crate) const SCREEN_VAL_SCOPE: u8 = 0x00;
 pub(crate) const SCREEN_VAL_DMM: u8 = 0x01;
