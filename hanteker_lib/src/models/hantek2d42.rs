@@ -365,7 +365,7 @@ impl Hantek2D42 {
         Ok(Self::new(usb, config))
     }
 
-    /// ================================================================= DEVICE
+    // ================================================================= DEVICE
 
     pub fn get_config(&self) -> &HantekConfig {
         &self.config
@@ -595,7 +595,7 @@ impl Hantek2D42 {
         }
     }
 
-    /// ================================================================ CHANNEL
+    // ================================================================ CHANNEL
 
     pub fn enable_channel(&mut self, channel_no: usize) -> Result<(), Hantek2D42Error> {
         self.assert_channel_no(channel_no);
@@ -1070,7 +1070,7 @@ impl Hantek2D42 {
         Ok(parse_scope_settings(&reply))
     }
 
-    /// ================================================================== SCOPE
+    // ================================================================== SCOPE
 
     pub fn set_time_scale(&mut self, time_scale: TimeScale) -> Result<(), Hantek2D42Error> {
         let raw = match time_scale {
@@ -1295,7 +1295,7 @@ impl Hantek2D42 {
             .map(|_| self.config.trigger_level = Some(trigger_level as f32))
     }
 
-    /// ==================================================================== DMM
+    // ==================================================================== DMM
 
     /// Selects what the multimeter measures. The device has to be switched to
     /// the multimeter with [`Hantek2D42::set_device_function`] for it to
@@ -1382,7 +1382,7 @@ impl Hantek2D42 {
         })
     }
 
-    ///=================================================================== AWG
+    // =================================================================== AWG
 
     pub fn set_awg_type(&mut self, awg_type: AwgType) -> Result<(), Hantek2D42Error> {
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
@@ -1663,7 +1663,7 @@ impl Hantek2D42 {
         })
     }
 
-    ///=============================================================== INTERNAL
+    // =============================================================== INTERNAL
 
     fn cmd(func: u16) -> HantekCommandBuilder {
         HantekCommandBuilder::new()
