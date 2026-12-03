@@ -33,7 +33,9 @@ A cargo workspace of three crates, edition 2024, all of the same version.
 
 ### hanteker_gui
 
-- `main.rs`: starts eframe with the remembered window size.
+- `main.rs`: starts eframe with the remembered window size and the icon.
+  `assets/`: the icon, as SVG and made from it as PNG and ICO, and the
+  desktop entry for Linux. `build.rs` puts the icon into the Windows binary.
 - `device.rs`: the worker thread. It alone owns the USB device; the UI sends
   it `Command`s and gets `Event`s over channels, and never blocks on USB.
   Locks the device while it captures, drops captures that are of other

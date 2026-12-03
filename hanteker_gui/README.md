@@ -103,3 +103,15 @@ it is not a measurement. Whether the output is on the device does not tell,
 so that is only known once it is turned on or off here.
 
 ![The Generator tab, without a device](screenshots/generator.png)
+
+## Icon
+
+The window has the icon of the program on Windows, on macOS and under X11.
+A window on Wayland has none of its own: it gets the one of the desktop
+entry of the program. To have that, and the program in the menu, with
+`hanteker_gui` somewhere in the `PATH`:
+
+    install -Dm644 hanteker_gui/assets/hanteker.desktop ~/.local/share/applications/hanteker.desktop
+    install -Dm644 hanteker_gui/assets/icon.svg ~/.local/share/icons/hicolor/scalable/apps/hanteker.svg
+
+`assets/icon.svg` is the drawing; `icon.png` and `icon.ico` are made from it.
