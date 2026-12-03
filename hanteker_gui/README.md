@@ -90,6 +90,11 @@ seconds, then the volts of each channel, then the math trace if it is on.
 `PNG` saves a picture of the
 screen as it is when the button is pressed.
 
+The models without a generator, the 2C42 and 2C72, put a square out
+instead, 1 kHz when they are switched on. For them the controls of the scope
+have a `Test signal` section that sets its frequency and how much of the
+period it is high, and the `Generator` tab is off.
+
 The `Generator` tab is for the models that have one, the 2D42 and 2D72. Its
 controls take over what the generator is set to, changes go to the device as
 they are made, within what the device lets choose with its own keys. The

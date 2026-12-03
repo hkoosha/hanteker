@@ -10,7 +10,7 @@ use eframe::egui;
 use hanteker_lib::device::cfg::DeviceFunction;
 use hanteker_lib::device::usb::HantekUsbError;
 use hanteker_lib::models::hantek2d42::{
-    AwgReadback, DmmReading, Hantek2D42, Hantek2D42Error, RawScopeSettings,
+    AwgReadback, DmmReading, Hantek2D42, Hantek2D42Error, RawScopeSettings, model_name,
 };
 use log::{debug, warn};
 
@@ -97,6 +97,14 @@ pub struct Acquire {
     pub samples: usize,
 }
 
+/// The square that a device without a generator puts out instead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TestSignal {
+    pub frequency_hz: u32,
+    /// The part of the period it is high, in percent.
+    pub duty: u8,
+}
+
 pub enum Command {
     /// Leave the device in order and end.
     Quit,
@@ -120,8 +128,9 @@ pub struct Capture {
 }
 
 pub enum Event {
-    /// Device name and, if they could be read, its current scope settings.
-    Connected(String, Option<RawScopeSettings>),
+    /// Device name, its current scope settings if they could be read, and
+    /// whether it has a generator if it tells.
+    Connected(String, Option<RawScopeSettings>, Option<bool>),
     Disconnected,
     /// Settings read back after changing some: the device adjusts related
     /// ones on its own.
@@ -131,6 +140,8 @@ pub enum Event {
     /// The generator settings, read while the device is switched to the
     /// generator. `None` if the device does not tell them.
     Awg(Option<AwgReadback>),
+    /// The square that a device without a generator puts out instead.
+    TestSignal(TestSignal),
     /// The device refused to switch to this function: it does not have it.
     FunctionUnavailable(DeviceFunction),
     Capture(Capture),
@@ -234,6 +245,8 @@ struct Worker {
     locked: bool,
     /// Whether the scope itself was running before acquisition began.
     was_running: bool,
+    /// Whether the device has a generator, if it tells.
+    has_generator: Option<bool>,
     /// Keep reading the multimeter.
     dmm: bool,
     /// The last multimeter read failed: say so once, not five times a second.
@@ -309,6 +322,7 @@ impl Worker {
             next_poll: Instant::now(),
             locked: false,
             was_running: true,
+            has_generator: None,
             dmm: false,
             dmm_failing: false,
         }
@@ -378,7 +392,10 @@ impl Worker {
             Command::Connect => {
                 self.disconnect();
                 match self.connect() {
-                    Ok((info, settings)) => self.emit(Event::Connected(info, settings)),
+                    Ok((info, settings)) => {
+                        self.emit(Event::Connected(info, settings, self.has_generator));
+                        self.read_test_signal();
+                    }
                     Err(message) => self.emit(Event::Error(message)),
                 }
             }
@@ -522,6 +539,25 @@ impl Worker {
                 None
             }
         };
+        self.has_generator = match device.read_has_generator() {
+            Ok(has) => Some(has),
+            Err(error) => {
+                debug!("the device does not tell its model: {}", describe(&error));
+                None
+            }
+        };
+        // All the models call themselves the same over USB: name the one
+        // this is, if it tells.
+        let info = match self.has_generator {
+            Some(has_generator) => {
+                let serial = device.read_serial_number().unwrap_or_else(|error| {
+                    debug!("can not read the serial number: {}", describe(&error));
+                    None
+                });
+                format!("Hantek {}", model_name(has_generator, serial.as_deref()))
+            }
+            None => info,
+        };
 
         self.device = Some(device);
         Ok((info.trim().to_string(), settings))
@@ -562,6 +598,28 @@ impl Worker {
             }
             None => {}
         }
+        self.read_test_signal();
+    }
+
+    /// Reads what a device without a generator puts out instead.
+    fn read_test_signal(&mut self) {
+        if self.has_generator != Some(false) {
+            return;
+        }
+        let Some(device) = self.device.as_mut() else {
+            return;
+        };
+        let read = device.read_awg_frequency().and_then(|frequency_hz| {
+            let duty = device.read_awg_duty_square()?;
+            Ok(TestSignal {
+                frequency_hz,
+                duty: (duty * 100.0).round() as u8,
+            })
+        });
+        match read {
+            Ok(signal) => self.emit(Event::TestSignal(signal)),
+            Err(error) => debug!("can not read the test signal: {}", describe(&error)),
+        }
     }
 
     fn read_dmm(&mut self) {
@@ -586,6 +644,7 @@ impl Worker {
 
     fn disconnect(&mut self) {
         self.dmm = false;
+        self.has_generator = None;
         self.readback_pending = false;
         if self.acquire.mode != AcquireMode::Stop
             && let Err(error) = self.end_acquiring()

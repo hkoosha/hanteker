@@ -75,6 +75,13 @@ What the device does that is not obvious:
   with the next run; the settings read back are those of the capture held.
 - Levels and positions are in units of the screen, 25 to a division, not in
   volts: the trigger level moves along with its channel.
+- It tells whether it has a generator: `read_has_generator`. The C models
+  put a square out instead, and take the frequency and the square duty of
+  the generator for it, in any function. They refuse to switch to the
+  generator.
+- All the models are `HT2xxLxx` over USB. Which one it is the device makes
+  up itself from the generator and the end of its serial number, `-70` or
+  `-40`: `read_model`. A device may have no serial number.
 - Setting command `0x17` is the self-calibration. Never send it.
 
 ## Building and checking
