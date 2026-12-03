@@ -46,8 +46,20 @@ and frequency, period and duty cycle if the screen holds a whole period.
 drag where needed. Times are read from the trigger point, voltages in the
 scale of each channel.
 
+`View` chooses what the screen shows of a capture. `Time` is volts over
+time. `XY` is channel 2 over channel 1. `Spectrum` is the levels of the
+frequencies in the capture of one trace, up to half the sample rate, in dB
+of one volt RMS: it is made of all 1200 samples of the capture with a Hann
+window, and the highest peak is marked and told below. The markers and the
+cursors are those of `Time` alone.
+
+`Math` adds a trace computed from both channels, in volts: their sum, their
+difference or their product. It is drawn around the centre of the screen, at
+the larger of the two scales, or at the product of the scales if it is one.
+
 `CSV` saves the samples on the screen: the time from the trigger point in
-seconds, then the volts of each channel. `PNG` saves a picture of the
+seconds, then the volts of each channel, then the math trace if it is on.
+`PNG` saves a picture of the
 screen as it is when the button is pressed.
 
 The `Generator` tab is for the models that have one, the 2D42 and 2D72. Its

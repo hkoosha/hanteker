@@ -1,0 +1,278 @@
+//! What is computed from the captured traces: the math trace and the
+//! spectrum.
+
+use crate::screen::{Trace, MATH_CHANNEL};
+
+/// What the math trace is made of the two channels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MathOp {
+    Off,
+    Add,
+    Sub,
+    SubReverse,
+    Mul,
+}
+
+impl MathOp {
+    pub const ALL: [MathOp; 5] = [
+        MathOp::Off,
+        MathOp::Add,
+        MathOp::Sub,
+        MathOp::SubReverse,
+        MathOp::Mul,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MathOp::Off => "Off",
+            MathOp::Add => "CH1 + CH2",
+            MathOp::Sub => "CH1 − CH2",
+            MathOp::SubReverse => "CH2 − CH1",
+            MathOp::Mul => "CH1 × CH2",
+        }
+    }
+
+    /// The unit of the result of two voltages.
+    pub fn unit(self) -> &'static str {
+        match self {
+            MathOp::Mul => "V²",
+            _ => "V",
+        }
+    }
+
+    fn apply(self, ch1: f32, ch2: f32) -> f32 {
+        match self {
+            MathOp::Off => 0.0,
+            MathOp::Add => ch1 + ch2,
+            MathOp::Sub => ch1 - ch2,
+            MathOp::SubReverse => ch2 - ch1,
+            MathOp::Mul => ch1 * ch2,
+        }
+    }
+}
+
+/// How the samples of a channel become volts.
+#[derive(Clone, Copy)]
+pub struct Volts {
+    /// Where zero volts is, in divisions from the centre of the screen.
+    pub offset_div: f32,
+    pub per_div: f32,
+}
+
+pub struct Math {
+    /// As the traces of the channels, but with zero at the centre of the
+    /// screen and with `per_div` of `unit` to the division.
+    pub trace: Trace,
+    pub per_div: f32,
+    pub unit: &'static str,
+}
+
+/// The math trace of the traces of both channels. It is drawn at the larger
+/// of their scales, or at the product of their scales if it is one.
+pub fn math(op: MathOp, traces: [(&Trace, Volts); 2]) -> Option<Math> {
+    let [(ch1, volts1), (ch2, volts2)] = traces;
+    if op == MathOp::Off || ch1.divs.len() != ch2.divs.len() {
+        return None;
+    }
+    let per_div = match op {
+        MathOp::Mul => volts1.per_div * volts2.per_div,
+        _ => volts1.per_div.max(volts2.per_div),
+    };
+    let combine = |ch1: &[f32], ch2: &[f32]| -> Vec<f32> {
+        ch1.iter()
+            .zip(ch2)
+            .map(|(a, b)| {
+                op.apply(
+                    (a - volts1.offset_div) * volts1.per_div,
+                    (b - volts2.offset_div) * volts2.per_div,
+                ) / per_div
+            })
+            .collect()
+    };
+    Some(Math {
+        trace: Trace {
+            channel: MATH_CHANNEL,
+            divs: combine(&ch1.divs, &ch2.divs),
+            per_div: ch1.per_div,
+            start_div: ch1.start_div,
+            // Right for sums and differences. The curve of a product has
+            // more to it than that of its factors, but not that it shows.
+            curve: combine(&ch1.curve, &ch2.curve),
+            curve_step: ch1.curve_step,
+            whole: combine(&ch1.whole, &ch2.whole),
+        },
+        per_div,
+        unit: op.unit(),
+    })
+}
+
+pub struct Spectrum {
+    /// The level at each frequency, from zero up in steps of `step` Hz: in
+    /// dB of the RMS value of a sine of that frequency, 0 dB being 1.
+    pub db: Vec<f32>,
+    pub step: f64,
+    /// Frequency in Hz and level of the highest peak.
+    pub peak: Option<(f64, f32)>,
+}
+
+/// Levels below this are not told apart, in dB.
+const FLOOR_DB: f32 = -200.0;
+
+/// The spectrum of `samples` taken `rate` times a second, up to half of
+/// that rate. Their mean is taken off before, so there is nothing at zero.
+///
+/// The samples are weighted with a Hann window, which keeps a frequency that
+/// does not fit the capture a whole number of times from smearing all over
+/// the spectrum. No fast transform is needed for the few samples there are.
+pub fn spectrum(samples: &[f32], rate: f64) -> Option<Spectrum> {
+    let count = samples.len();
+    if count < 8 || rate <= 0.0 {
+        return None;
+    }
+    let turn = std::f64::consts::TAU / count as f64;
+    let (sin, cos): (Vec<f64>, Vec<f64>) = (0..count).map(|i| (i as f64 * turn).sin_cos()).unzip();
+    let window: Vec<f64> = cos.iter().map(|cos| 0.5 - 0.5 * cos).collect();
+    // The mean as the window weighs it: the plain one is off where the
+    // capture does not hold whole periods, and what it is off by would show
+    // as a level at zero.
+    let mean = samples
+        .iter()
+        .zip(&window)
+        .map(|(&value, weight)| value as f64 * weight)
+        .sum::<f64>()
+        / window.iter().sum::<f64>();
+    let weighted: Vec<f64> = samples
+        .iter()
+        .zip(&window)
+        .map(|(&value, weight)| (value as f64 - mean) * weight)
+        .collect();
+    // The window sums up to half the count: this makes a sine of amplitude
+    // one come out as one, and the square root of a half is its RMS value.
+    let scale = 2.0 / (0.5 * count as f64) * std::f64::consts::FRAC_1_SQRT_2;
+
+    let db: Vec<f32> = (0..=count / 2)
+        .map(|bin| {
+            let (mut re, mut im) = (0.0, 0.0);
+            let mut angle = 0;
+            for &value in &weighted {
+                re += value * cos[angle];
+                im -= value * sin[angle];
+                angle += bin;
+                if angle >= count {
+                    angle -= count;
+                }
+            }
+            let rms = (re * re + im * im).sqrt() * scale;
+            (20.0 * rms.log10()).max(FLOOR_DB as f64) as f32
+        })
+        .collect();
+
+    // The highest bin. A sine between two bins shows in both, lower than it
+    // is: with a Hann window, the ratio of the two tells where between them
+    // it is and how much it lost.
+    let peak = (1..db.len() - 1)
+        .max_by(|&a, &b| db[a].total_cmp(&db[b]))
+        .filter(|&bin| db[bin] > FLOOR_DB)
+        .map(|bin| {
+            let (left, top, right) = (db[bin - 1], db[bin], db[bin + 1]);
+            let (next, towards) = if right > left {
+                (right, 1.0)
+            } else {
+                (left, -1.0)
+            };
+            let ratio = 10f64.powf((next - top) as f64 / 20.0);
+            let shift = ((2.0 * ratio - 1.0) / (ratio + 1.0)).clamp(0.0, 0.5);
+            let angle = std::f64::consts::PI * shift;
+            let lost = if shift > 1e-6 {
+                angle / angle.sin() * (1.0 - shift * shift)
+            } else {
+                1.0
+            };
+            (
+                (bin as f64 + towards * shift) * rate / count as f64,
+                top + 20.0 * lost.log10() as f32,
+            )
+        });
+
+    Some(Spectrum {
+        db,
+        step: rate / count as f64,
+        peak,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trace(channel: usize, divs: Vec<f32>) -> Trace {
+        Trace {
+            channel,
+            whole: divs.clone(),
+            divs,
+            per_div: 100.0,
+            start_div: 0.0,
+            curve: Vec::new(),
+            curve_step: 0,
+        }
+    }
+
+    #[test]
+    fn math_ops() {
+        let ch1 = trace(1, vec![1.0, 2.0, -1.0]);
+        let ch2 = trace(2, vec![0.0, 1.0, 3.0]);
+        // 2 V, 4 V and -2 V against 0.5 V, 1 V and 2 V.
+        let volts = [
+            Volts {
+                offset_div: 0.0,
+                per_div: 2.0,
+            },
+            Volts {
+                offset_div: -1.0,
+                per_div: 0.5,
+            },
+        ];
+        let of = |op| math(op, [(&ch1, volts[0]), (&ch2, volts[1])]).unwrap();
+
+        let sum = of(MathOp::Add);
+        assert_eq!(sum.per_div, 2.0);
+        assert_eq!(sum.trace.divs, vec![1.25, 2.5, 0.0]);
+        assert_eq!(sum.trace.whole, sum.trace.divs);
+        assert_eq!(of(MathOp::Sub).trace.divs, vec![0.75, 1.5, -2.0]);
+        assert_eq!(of(MathOp::SubReverse).trace.divs, vec![-0.75, -1.5, 2.0]);
+        let product = of(MathOp::Mul);
+        assert_eq!((product.per_div, product.unit), (1.0, "V²"));
+        assert_eq!(product.trace.divs, vec![1.0, 4.0, -4.0]);
+
+        assert!(math(MathOp::Off, [(&ch1, volts[0]), (&ch2, volts[1])]).is_none());
+        let short = trace(2, vec![0.0]);
+        assert!(math(MathOp::Add, [(&ch1, volts[0]), (&short, volts[1])]).is_none());
+    }
+
+    #[test]
+    fn spectrum_of_sine() {
+        // 2 V of amplitude on 1 V, 60.3 Hz, sampled a thousand times a
+        // second: between two of the steps of 0.83 Hz.
+        let samples: Vec<f32> = (0..1200)
+            .map(|i| 1.0 + 2.0 * (i as f32 * std::f32::consts::TAU * 60.3 / 1000.0).sin())
+            .collect();
+        let spectrum = spectrum(&samples, 1000.0).unwrap();
+        assert_eq!(spectrum.db.len(), 601);
+        assert!((spectrum.step - 1000.0 / 1200.0).abs() < 1e-9);
+
+        let (frequency, level) = spectrum.peak.unwrap();
+        assert!((frequency - 60.3).abs() < 0.01, "{frequency}");
+        // 1.41 V RMS is 3 dB.
+        assert!((level - 3.01).abs() < 0.02, "{level}");
+        // Nothing of the 1 V, and little far off the sine.
+        assert!(spectrum.db[0] < -60.0);
+        assert!(spectrum.db[300] < -60.0);
+    }
+
+    #[test]
+    fn spectrum_of_nothing() {
+        assert!(spectrum(&[0.0; 4], 1000.0).is_none());
+        let flat = spectrum(&[1.0; 100], 1000.0).unwrap();
+        assert!(flat.peak.is_none());
+    }
+}

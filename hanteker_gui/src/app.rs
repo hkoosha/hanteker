@@ -9,10 +9,13 @@ use hanteker_lib::device::cfg::{
 };
 use hanteker_lib::models::hantek2d42::{DmmReading, AWG_MAX_LEVEL};
 
+use crate::analysis::{self, Math, MathOp, Volts};
 use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
 use crate::export::{self, Saved};
 use crate::measure;
-use crate::screen::{self, Marker, ScreenInfo, Trace, Waveform, CHANNEL_COLORS};
+use crate::screen::{
+    self, Graph, GraphLine, Marker, ScreenInfo, Trace, Waveform, CHANNEL_COLORS, MATH_CHANNEL,
+};
 use crate::settings::{
     capture_secs, format_volts, format_wait, pretty_unit, probe_factor, samples_per_div,
     scale_volts, time_scale_secs, AwgSettings, Settings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV,
@@ -35,6 +38,17 @@ const SLOW_CAPTURE_SECS: f64 = 1.0;
 
 /// A slow capture this much late is taken to wait for its trigger.
 const OVERDUE_SECS: f64 = 1.5;
+
+/// What the scope screen shows of a capture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// Volts over time.
+    Time,
+    /// Channel 2 over channel 1.
+    Xy,
+    /// Levels over frequency.
+    Spectrum,
+}
 
 /// Minimum, maximum and average of the multimeter readings.
 #[derive(Default)]
@@ -120,6 +134,10 @@ pub struct HantekerApp {
     cursors_level: [f32; 2],
     /// Draw a curve through the samples where they are far apart.
     smooth: bool,
+    view: View,
+    math: MathOp,
+    /// The channel the spectrum is of, or `MATH_CHANNEL`.
+    spectrum_of: usize,
 
     dmm_mode: DmmMode,
     /// The mode was chosen here and the device has not been told yet.
@@ -164,6 +182,9 @@ impl HantekerApp {
             cursors_level_on: false,
             cursors_level: [-1.0, 1.0],
             smooth: true,
+            view: View::Time,
+            math: MathOp::Off,
+            spectrum_of: 1,
             error: None,
             notice: None,
             screen_rect: None,
@@ -503,7 +524,8 @@ impl HantekerApp {
                         )
                         .clicked()
                     {
-                        let text = export::csv(&self.traces, &self.settings);
+                        let math = self.math_trace();
+                        let text = export::csv(&self.traces, &self.settings, math.as_ref());
                         self.save(ui.ctx(), text.into_bytes(), "csv");
                     }
                     if ui
@@ -1009,54 +1031,299 @@ impl HantekerApp {
             })
             .collect();
 
-        // The measurements of each trace and the two rows of cursors.
-        let readout_height = 24.0 * (self.traces.len().max(1) + 2) as f32;
+        let math = self.math_trace();
+        if let Some(math) = &math {
+            caption += &format!("    M {}/div", format_math(math.per_div, math.unit));
+        }
+
+        // The measurements of each trace, the two rows of cursors and the
+        // row of the views.
+        let rows = self.traces.len().max(1) + math.is_some() as usize + 3;
+        let readout_height = 24.0 * rows as f32;
         let mut size = ui.available_size();
         size.y = (size.y - readout_height).max(100.0);
 
         self.screen_rect = Some(egui::Rect::from_min_size(ui.cursor().min, size));
-        let action = screen::show(
+        let mut peak = None;
+        match self.view {
+            View::Xy => self.xy_view(ui, size, &state, state_color),
+            View::Spectrum => {
+                peak = self.spectrum_view(ui, size, math.as_ref(), &state, state_color);
+            }
+            View::Time => {
+                let action = screen::show(
+                    ui,
+                    size,
+                    &ScreenInfo {
+                        traces: &self.traces,
+                        math: math.as_ref().map(|math| &math.trace),
+                        h_divs: H_DIVS as usize,
+                        offsets: &offsets,
+                        trigger: Some(Marker {
+                            channel: settings.trigger_source,
+                            div: settings.trigger_level_div,
+                        }),
+                        time_div: settings.time_offset_div,
+                        cursors_time: self.cursors_time_on.then_some(self.cursors_time),
+                        cursors_level: self.cursors_level_on.then_some(self.cursors_level),
+                        smooth: self.smooth,
+                        caption: &caption,
+                        state: &state,
+                        state_color,
+                    },
+                );
+
+                // What was dragged on the screen. The sync that follows every frame
+                // sends it to the device.
+                if let Some((channel, div)) = action.channel_offset {
+                    self.settings.channels[channel - 1].offset_div = div;
+                }
+                if let Some(div) = action.trigger_level {
+                    self.settings.trigger_level_div = div;
+                }
+                if let Some(div) = action.time_div {
+                    self.settings.time_offset_div = div;
+                }
+
+                if let Some((idx, div)) = action.cursor_time {
+                    self.cursors_time[idx] = div;
+                }
+                if let Some((idx, div)) = action.cursor_level {
+                    self.cursors_level[idx] = div;
+                }
+            }
+        }
+
+        self.readout(ui, math.as_ref());
+        self.cursor_readout(ui);
+        self.analysis_row(ui, peak);
+    }
+
+    /// How the samples of a channel, 1 or 2, become volts.
+    fn volts_of(&self, channel: usize) -> Volts {
+        let settings = &self.settings.channels[channel - 1];
+        Volts {
+            offset_div: settings.offset_div,
+            per_div: scale_volts(&settings.scale) * probe_factor(&settings.probe),
+        }
+    }
+
+    fn trace_of(&self, channel: usize) -> Option<&Trace> {
+        self.traces.iter().find(|trace| trace.channel == channel)
+    }
+
+    /// The math trace, if it is on and both channels are captured.
+    fn math_trace(&self) -> Option<Math> {
+        analysis::math(
+            self.math,
+            [
+                (self.trace_of(1)?, self.volts_of(1)),
+                (self.trace_of(2)?, self.volts_of(2)),
+            ],
+        )
+    }
+
+    /// Channel 2 over channel 1.
+    fn xy_view(&mut self, ui: &mut egui::Ui, size: egui::Vec2, state: &str, state_color: Color32) {
+        // What a sample can be reaches a little beyond the eight divisions
+        // of the screen: ten take all of it.
+        const DIVS: usize = 10;
+        let mut lines = Vec::new();
+        if let (Some(x), Some(y)) = (self.trace_of(1), self.trace_of(2)) {
+            let (x, y) = if self.smooth && !x.curve.is_empty() && x.curve.len() == y.curve.len() {
+                (&x.curve, &y.curve)
+            } else {
+                (&x.divs, &y.divs)
+            };
+            lines.push(GraphLine {
+                color: CHANNEL_COLORS[1],
+                points: x
+                    .iter()
+                    .zip(y)
+                    .map(|(x, y)| [x + DIVS as f32 / 2.0, y + V_DIVS / 2.0])
+                    .collect(),
+            });
+        }
+        let scale = |idx: usize| pretty_unit(&self.settings.channels[idx].scale);
+        let caption = format!("X CH1 {}/div    Y CH2 {}/div", scale(0), scale(1));
+        screen::show_graph(
             ui,
             size,
-            &ScreenInfo {
-                traces: &self.traces,
-                h_divs: H_DIVS as usize,
-                offsets: &offsets,
-                trigger: Some(Marker {
-                    channel: settings.trigger_source,
-                    div: settings.trigger_level_div,
-                }),
-                time_div: settings.time_offset_div,
-                cursors_time: self.cursors_time_on.then_some(self.cursors_time),
-                cursors_level: self.cursors_level_on.then_some(self.cursors_level),
-                smooth: self.smooth,
+            &Graph {
+                h_divs: DIVS,
+                v_divs: V_DIVS as usize,
+                square: true,
+                axes: true,
+                lines: &lines,
+                mark: None,
+                x_labels: &[],
+                y_labels: &[],
+                message: lines
+                    .is_empty()
+                    .then_some("XY takes a capture of both channels."),
                 caption: &caption,
-                state: &state,
+                state,
                 state_color,
             },
         );
+    }
 
-        // What was dragged on the screen. The sync that follows every frame
-        // sends it to the device.
-        if let Some((channel, div)) = action.channel_offset {
-            self.settings.channels[channel - 1].offset_div = div;
+    /// The spectrum of one of the traces. Returns what to tell of its
+    /// highest peak.
+    fn spectrum_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        size: egui::Vec2,
+        math: Option<&Math>,
+        state: &str,
+        state_color: Color32,
+    ) -> Option<String> {
+        const DB_PER_DIV: f32 = 10.0;
+
+        // Of what there is, if what was chosen is not there.
+        let source = if self.spectrum_of == MATH_CHANNEL {
+            math.map(|math| (&math.trace, math.per_div, math.unit))
+        } else {
+            None
         }
-        if let Some(div) = action.trigger_level {
-            self.settings.trigger_level_div = div;
-        }
-        if let Some(div) = action.time_div {
-            self.settings.time_offset_div = div;
+        .or_else(|| {
+            let trace = self
+                .trace_of(self.spectrum_of)
+                .or_else(|| self.traces.first())?;
+            Some((trace, self.volts_of(trace.channel).per_div, "V"))
+        });
+        let spectrum = source.and_then(|(trace, per_div, _)| {
+            let values: Vec<f32> = trace.whole.iter().map(|div| div * per_div).collect();
+            let rate = trace.per_div as f64 / time_scale_secs(&self.settings.time_scale);
+            analysis::spectrum(&values, rate)
+        });
+
+        let mut lines = Vec::new();
+        let mut mark = None;
+        let mut x_labels = Vec::new();
+        let mut y_labels = Vec::new();
+        let mut caption = "Spectrum".to_owned();
+        let mut told = None;
+        if let (Some((trace, per_div, unit)), Some(spectrum)) = (source, &spectrum) {
+            let name = if trace.channel == MATH_CHANNEL {
+                "Math".to_owned()
+            } else {
+                format!("CH{}", trace.channel)
+            };
+            // dB of one volt RMS only if it is volts.
+            let db = if unit == "V" { "dBV" } else { "dB" };
+            // The largest sine the screen takes, four divisions of
+            // amplitude, is to stay below the top.
+            let full = 20.0 * (V_DIVS / 2.0 * per_div * std::f32::consts::FRAC_1_SQRT_2).log10();
+            let top = (full / DB_PER_DIV).ceil() * DB_PER_DIV;
+            let bottom = top - V_DIVS * DB_PER_DIV;
+            let span = spectrum.step * (spectrum.db.len() - 1) as f64;
+            let x_of = |frequency: f64| (frequency / span) as f32 * H_DIVS;
+            let y_of = |level: f32| (level - bottom) / DB_PER_DIV;
+
+            lines.push(GraphLine {
+                color: screen::color_of(trace.channel),
+                points: spectrum
+                    .db
+                    .iter()
+                    .enumerate()
+                    .map(|(bin, &level)| [x_of(bin as f64 * spectrum.step), y_of(level).max(0.0)])
+                    .collect(),
+            });
+            for div in (0..=H_DIVS as usize).step_by(2) {
+                let frequency = span * div as f64 / H_DIVS as f64;
+                let label = if div == 0 {
+                    "0 Hz".to_owned()
+                } else {
+                    format_si(frequency, "Hz")
+                };
+                x_labels.push((div as f32, label));
+            }
+            for div in 0..=V_DIVS as usize {
+                let level = bottom + div as f32 * DB_PER_DIV;
+                y_labels.push((div as f32, format!("{:.0}", level)));
+            }
+            caption = format!(
+                "Spectrum of {}    {} dB/div, in {}    {}",
+                name,
+                DB_PER_DIV,
+                db,
+                format_si(
+                    spectrum.step * spectrum.db.len().saturating_sub(1) as f64 * 2.0,
+                    "Sa/s"
+                ),
+            );
+            if let Some((frequency, level)) = spectrum.peak {
+                mark = Some([x_of(frequency), y_of(level)]);
+                told = Some(format!(
+                    "Peak {}   {:.1} {}",
+                    format_si(frequency, "Hz"),
+                    level,
+                    db
+                ));
+            }
         }
 
-        if let Some((idx, div)) = action.cursor_time {
-            self.cursors_time[idx] = div;
-        }
-        if let Some((idx, div)) = action.cursor_level {
-            self.cursors_level[idx] = div;
-        }
+        screen::show_graph(
+            ui,
+            size,
+            &Graph {
+                h_divs: H_DIVS as usize,
+                v_divs: V_DIVS as usize,
+                square: false,
+                axes: false,
+                lines: &lines,
+                mark,
+                x_labels: &x_labels,
+                y_labels: &y_labels,
+                message: lines.is_empty().then_some("No data captured yet."),
+                caption: &caption,
+                state,
+                state_color,
+            },
+        );
+        told
+    }
 
-        self.readout(ui);
-        self.cursor_readout(ui);
+    /// What is shown of the capture, and what is computed from it.
+    fn analysis_row(&mut self, ui: &mut egui::Ui, peak: Option<String>) {
+        ui.horizontal(|ui| {
+            ui.label("View");
+            ui.selectable_value(&mut self.view, View::Time, "Time");
+            ui.selectable_value(&mut self.view, View::Xy, "XY")
+                .on_hover_text("Channel 2 over channel 1.");
+            ui.selectable_value(&mut self.view, View::Spectrum, "Spectrum")
+                .on_hover_text("The levels of the frequencies in the capture.");
+            ui.separator();
+
+            ui.label(RichText::new("Math").color(screen::MATH_COLOR));
+            egui::ComboBox::from_id_salt("math")
+                .selected_text(self.math.label())
+                .show_ui(ui, |ui| {
+                    for op in MathOp::ALL {
+                        ui.selectable_value(&mut self.math, op, op.label());
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "A trace computed from both channels, in volts. It is drawn around \
+                     the centre of the screen.",
+                );
+
+            if self.view == View::Spectrum {
+                ui.separator();
+                ui.label("Of");
+                ui.selectable_value(&mut self.spectrum_of, 1, "CH1");
+                ui.selectable_value(&mut self.spectrum_of, 2, "CH2");
+                if self.math != MathOp::Off {
+                    ui.selectable_value(&mut self.spectrum_of, MATH_CHANNEL, "Math");
+                }
+                if let Some(peak) = peak {
+                    ui.separator();
+                    ui.label(peak);
+                }
+            }
+        });
     }
 
     /// The cursors: whether they are shown and what they read.
@@ -1199,10 +1466,27 @@ impl HantekerApp {
     }
 
     /// Simple measurements of what is on screen.
-    fn readout(&self, ui: &mut egui::Ui) {
+    fn readout(&self, ui: &mut egui::Ui, math: Option<&Math>) {
         if self.traces.is_empty() {
             ui.weak("No data captured yet.");
             return;
+        }
+        if let Some((math, (min, max, mean))) =
+            math.and_then(|math| Some((math, math.trace.min_max_mean()?)))
+        {
+            let value = |div: f32| format_math(div * math.per_div, math.unit);
+            ui.horizontal(|ui| {
+                ui.colored_label(screen::MATH_COLOR, RichText::new("M").strong());
+                ui.label(self.math.label());
+                ui.separator();
+                ui.label(format!("Peak to peak {}", value(max - min)));
+                ui.separator();
+                ui.label(format!("Mean {}", value(mean)));
+                ui.separator();
+                ui.label(format!("Min {}", value(min)));
+                ui.separator();
+                ui.label(format!("Max {}", value(max)));
+            });
         }
         for trace in &self.traces {
             let secs_per_sample = time_scale_secs(&self.settings.time_scale) / trace.per_div as f64;
@@ -1358,6 +1642,22 @@ fn format_si(value: f64, unit: &str) -> String {
         3
     };
     format!("{:.*} {}{}", decimals, scaled, prefix, unit)
+}
+
+/// A value of the math trace: volts, or volts squared.
+fn format_math(value: f32, unit: &str) -> String {
+    if unit == "V" {
+        return format_volts(value);
+    }
+    let abs = value.abs();
+    let decimals = if abs >= 100.0 {
+        0
+    } else if abs >= 1.0 {
+        2
+    } else {
+        4
+    };
+    format!("{:.*} {}", decimals, value, unit)
 }
 
 fn section(
