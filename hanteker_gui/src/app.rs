@@ -465,9 +465,7 @@ impl HantekerApp {
             let signal = self.test_signal;
             let mut actions: Vec<Action> = Vec::new();
             if signal.frequency_hz != applied.frequency_hz {
-                actions.push(Box::new(move |d| {
-                    d.set_awg_frequency(signal.frequency_hz as f32)
-                }));
+                actions.push(Box::new(move |d| d.set_awg_frequency(signal.frequency_hz)));
             }
             if signal.duty != applied.duty {
                 actions.push(Box::new(move |d| {

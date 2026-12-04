@@ -126,16 +126,6 @@ impl HantekCommandBuilder {
             raw[9]  // last
         )
     }
-
-    pub fn print_dump(self) -> Self {
-        println!("{}", self.dump());
-        self
-    }
-
-    pub fn print_dump_raw(self) -> Self {
-        println!("{}", self.dump_raw());
-        self
-    }
 }
 
 impl Default for HantekCommandBuilder {

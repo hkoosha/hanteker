@@ -173,7 +173,7 @@ pub(crate) struct AwgCli {
     pub(crate) r#type: Option<AwgType>,
 
     #[arg(long)]
-    pub(crate) frequency: Option<f32>,
+    pub(crate) frequency: Option<u32>,
 
     #[arg(short, long)]
     pub(crate) amplitude: Option<f32>,

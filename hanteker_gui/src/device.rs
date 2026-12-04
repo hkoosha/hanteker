@@ -340,30 +340,6 @@ fn is_device_gone(error: &Hantek2D42Error) -> bool {
     )
 }
 
-fn describe(error: &Hantek2D42Error) -> String {
-    match error {
-        Hantek2D42Error::HantekUsbError {
-            error,
-            failed_action,
-        } => {
-            let cause = match error {
-                HantekUsbError::ReadError { error }
-                | HantekUsbError::WriteError { error }
-                | HantekUsbError::UsbInterfaceReleaseError { error }
-                | HantekUsbError::ManufacturerReadUsbError { error }
-                | HantekUsbError::ProductReadUsbError { error }
-                | HantekUsbError::ReadLanguagesError { error }
-                | HantekUsbError::GetUsbDevicesError { error }
-                | HantekUsbError::OpenUsbDeviceError { error }
-                | HantekUsbError::GetConfigError { error } => format!(": {}", error),
-                _ => String::new(),
-            };
-            format!("{}: {}{}", failed_action, error, cause)
-        }
-        other => other.to_string(),
-    }
-}
-
 impl Worker {
     fn new(rx: Receiver<Command>, tx: Sender<Event>, ctx: egui::Context) -> Self {
         Self {
@@ -589,7 +565,7 @@ impl Worker {
         }
         let usb = self.usb.as_ref().unwrap();
 
-        let mut device = Hantek2D42::open(usb, USB_TIMEOUT).map_err(|e| describe(&e))?;
+        let mut device = Hantek2D42::open(usb, USB_TIMEOUT).map_err(|e| e.to_string())?;
         device
             .usb
             .claim()
@@ -606,7 +582,9 @@ impl Worker {
 
         // A program that was killed while it captured has left the device
         // locked, its keys and its screen off.
-        device.set_remote_control(false).map_err(|e| describe(&e))?;
+        device
+            .set_remote_control(false)
+            .map_err(|e| e.to_string())?;
 
         // The steps below start the scope, the device does that after every
         // capture. Find out first whether it was stopped, to stop it again.
@@ -615,31 +593,31 @@ impl Worker {
             .map_or(true, |settings| settings.running);
 
         // An earlier program may have left a capture half read.
-        device.reset_capture_state().map_err(|e| describe(&e))?;
+        device.reset_capture_state().map_err(|e| e.to_string())?;
         device
             .set_device_function(DeviceFunction::Scope)
-            .map_err(|e| describe(&e))?;
+            .map_err(|e| e.to_string())?;
         if !was_running {
-            device.stop().map_err(|e| describe(&e))?;
+            device.stop().map_err(|e| e.to_string())?;
         }
         let settings = match device.read_scope_settings() {
             Ok(settings) => Some(settings),
             Err(error) => {
-                warn!("can not read the device settings: {}", describe(&error));
+                warn!("can not read the device settings: {}", error);
                 None
             }
         };
         self.has_generator = match device.read_has_generator() {
             Ok(has) => Some(has),
             Err(error) => {
-                debug!("the device does not tell its model: {}", describe(&error));
+                debug!("the device does not tell its model: {}", error);
                 None
             }
         };
         self.patch = match device.read_firmware_patch() {
             Ok(patch) => patch,
             Err(error) => {
-                debug!("can not ask for the firmware patch: {}", describe(&error));
+                debug!("can not ask for the firmware patch: {}", error);
                 None
             }
         };
@@ -650,14 +628,14 @@ impl Worker {
         if self.patch.is_some_and(|patch| patch.restart_timing)
             && let Err(error) = device.set_restart_timing(RestartTiming::STOCK)
         {
-            debug!("can not set the restart timing: {}", describe(&error));
+            debug!("can not set the restart timing: {}", error);
         }
         // All the models call themselves the same over USB: name the one
         // this is, if it tells.
         let info = match self.has_generator {
             Some(has_generator) => {
                 let serial = device.read_serial_number().unwrap_or_else(|error| {
-                    debug!("can not read the serial number: {}", describe(&error));
+                    debug!("can not read the serial number: {}", error);
                     None
                 });
                 format!("Hantek {}", model_name(has_generator, serial.as_deref()))
@@ -680,7 +658,7 @@ impl Worker {
         if self.locked
             && let Err(error) = device.read_keys()
         {
-            debug!("can not read the keys: {}", describe(&error));
+            debug!("can not read the keys: {}", error);
         }
         let function = device.read_device_function();
         let awg = match function {
@@ -699,7 +677,7 @@ impl Worker {
         match awg {
             Some(Ok(awg)) => self.emit(Event::Awg(Some(awg))),
             Some(Err(error)) => {
-                debug!("can not read the generator: {}", describe(&error));
+                debug!("can not read the generator: {}", error);
                 self.emit(Event::Awg(None));
             }
             None => {}
@@ -724,7 +702,7 @@ impl Worker {
         });
         match read {
             Ok(signal) => self.emit(Event::TestSignal(signal)),
-            Err(error) => debug!("can not read the test signal: {}", describe(&error)),
+            Err(error) => debug!("can not read the test signal: {}", error),
         }
     }
 
@@ -739,10 +717,10 @@ impl Worker {
             }
             Err(error) if is_device_gone(&error) => self.fail(error),
             Err(error) => {
-                debug!("multimeter read failed: {}", describe(&error));
+                debug!("multimeter read failed: {}", error);
                 if !self.dmm_failing {
                     self.dmm_failing = true;
-                    self.emit(Event::Error(describe(&error)));
+                    self.emit(Event::Error(error.to_string()));
                 }
             }
         }
@@ -755,7 +733,7 @@ impl Worker {
         if self.acquire.mode != AcquireMode::Stop
             && let Err(error) = self.end_acquiring()
         {
-            debug!("can not restore the scope: {}", describe(&error));
+            debug!("can not restore the scope: {}", error);
         }
         self.acquire.mode = AcquireMode::Stop;
         self.patch = None;
@@ -764,7 +742,7 @@ impl Worker {
             // Give the device its keys and its screen back. Even if it was
             // not locked from here: an earlier program may have left it so.
             if let Err(error) = device.set_remote_control(false) {
-                debug!("can not unlock the device: {}", describe(&error));
+                debug!("can not unlock the device: {}", error);
             }
             self.locked = false;
             if let Err(error) = device.usb.release() {
@@ -796,7 +774,7 @@ impl Worker {
     fn fail(&mut self, error: Hantek2D42Error) {
         let was_acquiring = self.acquiring();
         self.acquire.mode = AcquireMode::Stop;
-        self.emit(Event::Error(describe(&error)));
+        self.emit(Event::Error(error.to_string()));
         if is_device_gone(&error) {
             self.device = None;
             self.emit(Event::Disconnected);

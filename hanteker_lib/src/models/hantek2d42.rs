@@ -63,7 +63,7 @@ const DMM_REPLY_LEN: usize = 14;
 
 #[derive(Error, Debug)]
 pub enum Hantek2D42Error {
-    #[error("error with usb device: {error}")]
+    #[error("{failed_action}: {error}")]
     HantekUsbError {
         error: HantekUsbError,
         failed_action: &'static str,
@@ -86,6 +86,9 @@ pub enum Hantek2D42Error {
 
     #[error("unexpected reply from device while {failed_action}")]
     UnexpectedReply { failed_action: &'static str },
+
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 
     #[error("the firmware of the device can not do this without the patch: {failed_action}")]
     NeedsFirmwarePatch { failed_action: &'static str },
@@ -289,6 +292,28 @@ fn time_offset_position(time_scale: u8, secs: f32) -> Option<u16> {
     (0.0..=TIME_POSITION_MAX as f64)
         .contains(&position)
         .then_some(position as u16)
+}
+
+/// A level of the generator, to either side of zero.
+fn check_level(what: &str, volts: f32) -> Result<(), Hantek2D42Error> {
+    if (-AWG_MAX_LEVEL..=AWG_MAX_LEVEL).contains(&volts) {
+        Ok(())
+    } else {
+        Err(Hantek2D42Error::InvalidArgument(format!(
+            "an {what} of {volts} V, the generator has {AWG_MAX_LEVEL} V to either side"
+        )))
+    }
+}
+
+/// A part of the period of the generator.
+fn check_duty(what: &str, duty: f32) -> Result<(), Hantek2D42Error> {
+    if (0.0..=1.0).contains(&duty) {
+        Ok(())
+    } else {
+        Err(Hantek2D42Error::InvalidArgument(format!(
+            "a {what} of {duty}, it is 0 to 1"
+        )))
+    }
 }
 
 /// The settings in the reply to `SCOPE_READ_SETTINGS`, of which the length
@@ -902,7 +927,7 @@ impl Hantek2D42 {
     // ================================================================ CHANNEL
 
     pub fn enable_channel(&mut self, channel_no: usize) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(match channel_no {
@@ -923,7 +948,7 @@ impl Hantek2D42 {
     }
 
     pub fn disable_channel(&mut self, channel_no: usize) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(match channel_no {
@@ -948,7 +973,7 @@ impl Hantek2D42 {
         channel_no: usize,
         coupling: Coupling,
     ) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(match channel_no {
@@ -977,7 +1002,7 @@ impl Hantek2D42 {
         channel_no: usize,
         probe: Probe,
     ) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(match channel_no {
@@ -1007,7 +1032,7 @@ impl Hantek2D42 {
         channel_no: usize,
         scale: Scale,
     ) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(match channel_no {
@@ -1045,7 +1070,7 @@ impl Hantek2D42 {
         channel_no: usize,
         volts: f32,
     ) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
         if !volts.is_finite() {
             return Err(Hantek2D42Error::ChannelAdjustmentError);
         }
@@ -1062,7 +1087,7 @@ impl Hantek2D42 {
         channel_no: usize,
         offset: u8,
     ) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
         // TODO sanitize offset value range.
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
@@ -1087,7 +1112,7 @@ impl Hantek2D42 {
         &mut self,
         channel_no: usize,
     ) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(match channel_no {
@@ -1111,7 +1136,7 @@ impl Hantek2D42 {
         &mut self,
         channel_no: usize,
     ) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(match channel_no {
@@ -1139,17 +1164,21 @@ impl Hantek2D42 {
     /// screen: around the trigger point, unless the time offset moves that.
     ///
     /// Waits for the device to have data, for as long as the USB timeout.
+    /// At least 64 samples, and no more than [`CAPTURE_MAX`] bytes for all
+    /// the channels together.
     pub fn capture(
         &mut self,
         channels: &[usize],
         num_samples: usize,
     ) -> Result<Vec<u8>, Hantek2D42Error> {
         if num_samples < 64 {
-            panic!("minimum number of samples is 64, asked for={}", num_samples);
+            return Err(Hantek2D42Error::InvalidArgument(format!(
+                "{num_samples} samples, at least 64 are captured"
+            )));
         }
 
         for channel_no in channels {
-            self.assert_channel_no(*channel_no);
+            Self::check_channel_no(*channel_no)?;
         }
 
         let num_channels = {
@@ -1159,7 +1188,9 @@ impl Hantek2D42 {
         };
 
         if num_channels == 0 {
-            panic!("no channel selected for capture");
+            return Err(Hantek2D42Error::InvalidArgument(
+                "no channel to capture".to_string(),
+            ));
         }
 
         let deadline = Instant::now() + self.timeout;
@@ -1181,11 +1212,11 @@ impl Hantek2D42 {
     /// [`Self::read_firmware_patch`] has found it, all of them come for one
     /// request.
     pub fn try_capture(&mut self, total: usize) -> Result<Option<Vec<u8>>, Hantek2D42Error> {
-        assert!(
-            (1..=CAPTURE_MAX).contains(&total),
-            "bad capture size: {}",
-            total
-        );
+        if !(1..=CAPTURE_MAX).contains(&total) {
+            return Err(Hantek2D42Error::InvalidArgument(format!(
+                "a capture of {total} bytes, the device has 1 to {CAPTURE_MAX}"
+            )));
+        }
 
         if !self.capture_synced {
             self.reset_capture_state()?;
@@ -1310,7 +1341,7 @@ impl Hantek2D42 {
                 .handle
                 .reset()
                 .map_err(|error| Hantek2D42Error::HantekUsbError {
-                    error: HantekUsbError::ReadError { error },
+                    error: HantekUsbError::ResetError { error },
                     failed_action: "usb reset",
                 })?;
             std::thread::sleep(USB_RESET_DELAY);
@@ -1525,7 +1556,7 @@ impl Hantek2D42 {
     /// it is on the screen, which is another voltage if the channels differ
     /// in scale, probe or position.
     pub fn set_trigger_source(&mut self, channel_no: usize) -> Result<(), Hantek2D42Error> {
-        self.assert_channel_no(channel_no);
+        Self::check_channel_no(channel_no)?;
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(SCOPE_TRIGGER_SOURCE)
@@ -1595,11 +1626,8 @@ impl Hantek2D42 {
         &mut self,
         trigger_level: f32,
     ) -> Result<(), Hantek2D42Error> {
-        if trigger_level.is_nan() || trigger_level.is_infinite() {
-            panic!(
-                "invalid value for trigger level, trigger_level={}",
-                trigger_level
-            );
+        if !trigger_level.is_finite() {
+            return Err(Hantek2D42Error::TriggerLevelAdjustmentError);
         }
 
         let settings = self.read_scope_settings()?;
@@ -1749,12 +1777,15 @@ impl Hantek2D42 {
     /// Sets the frequency of the generator in Hz. The device takes it in any
     /// of its functions, and the models without a generator take it for the
     /// square they put out instead.
-    pub fn set_awg_frequency(&mut self, frequency: f32) -> Result<(), Hantek2D42Error> {
-        // TODO sanitize frequency?
-
+    pub fn set_awg_frequency(&mut self, frequency_hz: u32) -> Result<(), Hantek2D42Error> {
+        if frequency_hz == 0 {
+            return Err(Hantek2D42Error::InvalidArgument(
+                "a frequency of 0 Hz".to_string(),
+            ));
+        }
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
             .set_cmd(AWG_FREQ)
-            .set_val_u32(frequency as u32)
+            .set_val_u32(frequency_hz)
             .into();
 
         self.usb
@@ -1767,8 +1798,7 @@ impl Hantek2D42 {
     }
 
     pub fn set_awg_amplitude(&mut self, amplitude: f32) -> Result<(), Hantek2D42Error> {
-        // TODO sanitize amplitude?
-
+        check_level("amplitude", amplitude)?;
         let raw = (amplitude.abs() * 1000.0).round() as u16;
         let sign = if amplitude.is_sign_negative() {
             1u16
@@ -1790,8 +1820,7 @@ impl Hantek2D42 {
     }
 
     pub fn set_awg_offset(&mut self, offset: f32) -> Result<(), Hantek2D42Error> {
-        // TODO sanitize offset?
-
+        check_level("offset", offset)?;
         let raw = (offset.abs() * 1000.0).round() as u16;
         let sign = if offset.is_sign_negative() {
             1u16
@@ -1816,8 +1845,7 @@ impl Hantek2D42 {
     /// [`Self::set_awg_frequency`], the device takes it in any of its
     /// functions, the models without a generator too.
     pub fn set_awg_duty_square(&mut self, duty: f32) -> Result<(), Hantek2D42Error> {
-        // TODO sanitize duty?
-
+        check_duty("square duty", duty)?;
         let raw = (duty * 100.0).round() as u16;
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
             .set_cmd(AWG_SQUARE_DUTY)
@@ -1834,8 +1862,7 @@ impl Hantek2D42 {
     }
 
     pub fn set_awg_duty_ramp(&mut self, duty: f32) -> Result<(), Hantek2D42Error> {
-        // TODO sanitize duty?
-
+        check_duty("ramp duty", duty)?;
         let raw = (duty * 100.0).round() as u16;
 
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
@@ -1863,8 +1890,16 @@ impl Hantek2D42 {
         low: f32,
         rise: f32,
     ) -> Result<(), Hantek2D42Error> {
-        // TODO sanitize high, low, rise?
-
+        check_duty("trapezoid high", high)?;
+        check_duty("trapezoid fall", low)?;
+        check_duty("trapezoid rise", rise)?;
+        // A little room for the sum of three values that are each rounded.
+        if high + low + rise > 1.0 + 1e-6 {
+            return Err(Hantek2D42Error::InvalidArgument(format!(
+                "trapezoid parts of {} together, at most 1",
+                high + low + rise
+            )));
+        }
         let raw_high = (high * 100.0).round() as u8;
         let raw_low = (low * 100.0).round() as u8;
         let raw_rise = (rise * 100.0).round() as u8;
@@ -1878,7 +1913,7 @@ impl Hantek2D42 {
             .write(WRITE_ENDPOINT, &cmd)
             .map_err(|error| Hantek2D42Error::HantekUsbError {
                 error,
-                failed_action: "setting awg ramp duty",
+                failed_action: "setting awg trapezoid duty",
             })
             .map(|_| ())
     }
@@ -2012,12 +2047,12 @@ impl Hantek2D42 {
             .set_last(0)
     }
 
-    fn assert_channel_no(&self, channel_no: usize) {
-        if channel_no != 1 && channel_no != 2 {
-            panic!(
-                "channel_no out of bound, expected 1 or 2, got: {}",
-                channel_no
-            );
+    fn check_channel_no(channel_no: usize) -> Result<(), Hantek2D42Error> {
+        match channel_no {
+            1 | 2 => Ok(()),
+            _ => Err(Hantek2D42Error::InvalidArgument(format!(
+                "channel {channel_no}, there are channels 1 and 2"
+            ))),
         }
     }
 }
