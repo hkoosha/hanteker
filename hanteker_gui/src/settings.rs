@@ -484,30 +484,13 @@ pub fn probe_factor(probe: &Probe) -> f32 {
     }
 }
 
-/// Turns the library's identifier-like names (`mv500`, `us20`) into `500 mV`,
-/// `20 µs`.
-/// Seconds per horizontal division.
-pub fn time_scale_secs(scale: &TimeScale) -> f64 {
-    // The names are the unit followed by the number: `us20`.
-    let raw = scale.to_string();
-    let split = raw.find(|c: char| c.is_ascii_digit()).unwrap_or(raw.len());
-    let (unit, number) = raw.split_at(split);
-    let factor = match unit {
-        "ns" => 1e-9,
-        "us" => 1e-6,
-        "ms" => 1e-3,
-        _ => 1.0,
-    };
-    number.parse::<f64>().unwrap_or(1.0) * factor
-}
-
 /// Captured samples per horizontal division at a time base.
 ///
 /// Below 500 ns per division the device can not sample any faster. It still
 /// sends as many samples, around the centre of the screen, of which fewer and
 /// fewer are on the screen: one and a quarter per division at 5 ns.
 pub fn samples_per_div(scale: &TimeScale) -> f32 {
-    let secs = time_scale_secs(scale);
+    let secs = scale.secs_per_div();
     if secs < FASTEST_SAMPLED_SECS {
         (secs / FASTEST_SAMPLE_SECS) as f32
     } else {
@@ -526,7 +509,7 @@ const CAPTURE_OVERHEAD_SECS: f64 = 0.25;
 /// out anything, two and a half screens of it, and nothing of a capture can
 /// be had before it is complete.
 pub fn capture_secs(scale: &TimeScale) -> f64 {
-    let secs_per_sample = time_scale_secs(scale) / samples_per_div(scale) as f64;
+    let secs_per_sample = scale.secs_per_div() / samples_per_div(scale) as f64;
     MEMORY_SAMPLES * secs_per_sample + CAPTURE_OVERHEAD_SECS
 }
 
@@ -542,6 +525,8 @@ pub fn format_wait(secs: f64) -> String {
     }
 }
 
+/// Turns the library's identifier-like names (`mv500`, `us20`) into `500 mV`,
+/// `20 µs`.
 pub fn pretty_unit(value: &impl Display) -> String {
     let raw = value.to_string();
     let split = raw.find(|c: char| c.is_ascii_digit()).unwrap_or(raw.len());
@@ -748,14 +733,5 @@ mod tests {
         assert_eq!(samples_per_div(&TimeScale::ns200), 50.0);
         assert_eq!(samples_per_div(&TimeScale::ns50), 12.5);
         assert_eq!(samples_per_div(&TimeScale::ns5), 1.25);
-    }
-
-    #[test]
-    fn time_scales() {
-        let close = |scale, secs: f64| (time_scale_secs(&scale) / secs - 1.0).abs() < 1e-9;
-        assert!(close(TimeScale::ns5, 5e-9));
-        assert!(close(TimeScale::us20, 20e-6));
-        assert!(close(TimeScale::ms1, 1e-3));
-        assert!(close(TimeScale::s500, 500.0));
     }
 }

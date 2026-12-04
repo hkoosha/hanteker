@@ -19,7 +19,7 @@ use crate::screen::{
 use crate::settings::{
     Action, AwgSettings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, Settings, V_DIVS, capture_secs,
     format_scale, format_volts, format_wait, pretty_unit, probe_factor, samples_per_div,
-    scale_volts, time_scale_secs,
+    scale_volts,
 };
 use crate::state::State;
 
@@ -1458,7 +1458,7 @@ impl HantekerApp {
         });
         let spectrum = source.and_then(|(trace, per_div, _)| {
             let values: Vec<f32> = trace.whole.iter().map(|div| div * per_div).collect();
-            let rate = trace.per_div as f64 / time_scale_secs(&self.settings.time_scale);
+            let rate = trace.per_div as f64 / self.settings.time_scale.secs_per_div();
             analysis::spectrum(&values, rate)
         });
 
@@ -1600,7 +1600,7 @@ impl HantekerApp {
                     "Two cursors to drag on the screen. Times are from the trigger point.",
                 );
             if self.cursors_time_on {
-                let secs_per_div = time_scale_secs(&self.settings.time_scale);
+                let secs_per_div = self.settings.time_scale.secs_per_div();
                 let time = |div: f32| (div - self.settings.time_offset_div) as f64 * secs_per_div;
                 let [x1, x2] = self.cursors_time.map(time);
                 ui.label(format!("X1 {}", format_si(x1, "s")));
@@ -1753,7 +1753,7 @@ impl HantekerApp {
             });
         }
         for trace in &self.traces {
-            let secs_per_sample = time_scale_secs(&self.settings.time_scale) / trace.per_div as f64;
+            let secs_per_sample = self.settings.time_scale.secs_per_div() / trace.per_div as f64;
             let Some((min, max, mean)) = trace.min_max_mean() else {
                 continue;
             };
