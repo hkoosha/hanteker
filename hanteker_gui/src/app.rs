@@ -9,7 +9,7 @@ use hanteker_lib::device::cfg::{
 };
 use hanteker_lib::models::hantek2d42::{AWG_MAX_LEVEL, DmmReading, FirmwarePatch};
 
-use crate::analysis::{self, Math, MathOp, Volts};
+use crate::analysis::{self, Math, MathOp, SpectrumAverage, Volts};
 use crate::device::{Acquire, AcquireMode, CaptureRate, Command, DeviceHandle, Event, TestSignal};
 use crate::export::{self, Saved};
 use crate::measure;
@@ -162,6 +162,16 @@ pub struct HantekerApp {
     math: MathOp,
     /// The channel the spectrum is of, or `MATH_CHANNEL`.
     spectrum_of: usize,
+    /// Of how many captures the spectrum shown is the mean: 1 for the last
+    /// one alone.
+    spectrum_captures: usize,
+    spectrum_average: SpectrumAverage,
+    /// The capture the last spectrum in the mean is of, by `captures`, and
+    /// what it was made of: the channel, its volts to the division, and the
+    /// math trace if it was that.
+    spectrum_averaged: Option<(u64, (usize, u32, MathOp))>,
+    /// How many captures have come.
+    captures: u64,
 
     dmm_mode: DmmMode,
     /// The mode was chosen here and the device has not been told yet.
@@ -242,6 +252,10 @@ impl HantekerApp {
             view: View::Time,
             math: MathOp::Off,
             spectrum_of: 1,
+            spectrum_captures: 1,
+            spectrum_average: SpectrumAverage::default(),
+            spectrum_averaged: None,
+            captures: 0,
             error: None,
             notice: None,
             screen_rect: None,
@@ -392,6 +406,7 @@ impl HantekerApp {
                 Event::Capture(capture) => {
                     self.traces =
                         screen::decode(&capture, samples_per_div(&self.settings.time_scale));
+                    self.captures += 1;
                     self.waiting = false;
                     self.capture_since = Instant::now();
                     self.rate_count += 1;
@@ -1442,6 +1457,10 @@ impl HantekerApp {
     ) -> Option<String> {
         const DB_PER_DIV: f32 = 10.0;
 
+        // Out of `self` while `source` has the traces of it.
+        let mut average = std::mem::take(&mut self.spectrum_average);
+        let mut averaged = self.spectrum_averaged;
+
         // Of what there is, if what was chosen is not there.
         let source = if self.spectrum_of == MATH_CHANNEL {
             math.map(|math| (&math.trace, math.per_div, math.unit))
@@ -1454,11 +1473,37 @@ impl HantekerApp {
                 .or_else(|| self.traces.first())?;
             Some((trace, self.volts_of(trace.channel).per_div, "V"))
         });
-        let spectrum = source.and_then(|(trace, per_div, _)| {
+        let time_scale = self.settings.time_scale.secs_per_div();
+        let of_capture = |(trace, per_div, _): (&Trace, f32, &str)| {
             let values: Vec<f32> = trace.whole.iter().map(|div| div * per_div).collect();
-            let rate = trace.per_div as f64 / self.settings.time_scale.secs_per_div();
-            analysis::spectrum(&values, rate)
-        });
+            analysis::spectrum(&values, trace.per_div as f64 / time_scale)
+        };
+        let spectrum = if self.spectrum_captures <= 1 {
+            average.clear();
+            averaged = None;
+            source.and_then(of_capture)
+        } else if let Some(source) = source {
+            // Each capture goes into the mean once, however often it is
+            // drawn. The mean is of one thing and of captures that followed
+            // each other: not of what was before another view was shown.
+            let made_of = (source.0.channel, source.1.to_bits(), self.math);
+            let (last, last_made_of) = averaged.unzip();
+            let new = last != Some(self.captures);
+            let other = last_made_of != Some(made_of);
+            if other || (new && last.is_none_or(|last| self.captures != last + 1)) {
+                average.clear();
+            }
+            if (new || other)
+                && let Some(spectrum) = of_capture(source)
+            {
+                average.add(&spectrum, self.spectrum_captures);
+            }
+            averaged = Some((self.captures, made_of));
+            average.spectrum()
+        } else {
+            None
+        };
+        let average_count = average.count();
 
         let mut lines = Vec::new();
         let mut mark = None;
@@ -1515,6 +1560,12 @@ impl HantekerApp {
                     "Sa/s"
                 ),
             );
+            if self.spectrum_captures > 1 {
+                caption += &format!(
+                    "    mean of {} of {}",
+                    average_count, self.spectrum_captures
+                );
+            }
             if let Some((frequency, level)) = spectrum.peak {
                 mark = Some([x_of(frequency), y_of(level)]);
                 told = Some(format!(
@@ -1525,6 +1576,9 @@ impl HantekerApp {
                 ));
             }
         }
+
+        self.spectrum_average = average;
+        self.spectrum_averaged = averaged;
 
         screen::show_graph(
             ui,
@@ -1580,6 +1634,25 @@ impl HantekerApp {
                 if self.math != MathOp::Off {
                     ui.selectable_value(&mut self.spectrum_of, MATH_CHANNEL, "Math");
                 }
+                ui.separator();
+                ui.label("Average");
+                egui::ComboBox::from_id_salt("spectrum_captures")
+                    .selected_text(spectrum_captures_label(self.spectrum_captures))
+                    .show_ui(ui, |ui| {
+                        for captures in SPECTRUM_CAPTURES {
+                            ui.selectable_value(
+                                &mut self.spectrum_captures,
+                                captures,
+                                spectrum_captures_label(captures),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Shows the mean of the spectra of the last captures. What is in one \
+                         capture and not in the next evens out: noise, and the harmonics an \
+                         edge makes that falls between two samples.",
+                    );
                 if let Some(peak) = peak {
                     ui.separator();
                     ui.label(peak);
@@ -1741,13 +1814,18 @@ impl HantekerApp {
                 ui.colored_label(screen::MATH_COLOR, RichText::new("M").strong());
                 ui.label(self.math.label());
                 ui.separator();
-                ui.label(format!("Peak to peak {}", value(max - min)));
+                let widest = if math.unit == "V" {
+                    WIDEST_VOLTS
+                } else {
+                    WIDEST_MATH
+                };
+                measurement(ui, "Peak to peak", &value(max - min), widest);
                 ui.separator();
-                ui.label(format!("Mean {}", value(mean)));
+                measurement(ui, "Mean", &value(mean), widest);
                 ui.separator();
-                ui.label(format!("Min {}", value(min)));
+                measurement(ui, "Min", &value(min), widest);
                 ui.separator();
-                ui.label(format!("Max {}", value(max)));
+                measurement(ui, "Max", &value(max), widest);
             });
         }
         for trace in &self.traces {
@@ -1763,28 +1841,31 @@ impl HantekerApp {
                     CHANNEL_COLORS[trace.channel - 1],
                     RichText::new(format!("CH{}", trace.channel)).strong(),
                 );
-                ui.label(format!("Vpp {}", format_volts((max - min) * volts_per_div)));
+                let vpp = format_volts((max - min) * volts_per_div);
+                measurement(ui, "Vpp", &vpp, WIDEST_VOLTS_POSITIVE);
                 ui.separator();
-                ui.label(format!("Mean {}", format_volts(volts(mean))));
+                measurement(ui, "Mean", &format_volts(volts(mean)), WIDEST_VOLTS);
                 ui.separator();
-                ui.label(format!("Min {}", format_volts(volts(min))));
+                measurement(ui, "Min", &format_volts(volts(min)), WIDEST_VOLTS);
                 ui.separator();
-                ui.label(format!("Max {}", format_volts(volts(max))));
+                measurement(ui, "Max", &format_volts(volts(max)), WIDEST_VOLTS);
 
                 let cycles = measure::cycles(&trace.divs);
                 if let Some(rms) = measure::rms(&trace.divs, cycles.as_ref(), volts) {
                     ui.separator();
-                    ui.label(format!("RMS {}", format_volts(rms)));
+                    measurement(ui, "RMS", &format_volts(rms), WIDEST_VOLTS_POSITIVE);
                 }
                 ui.separator();
                 match &cycles {
                     Some(cycles) => {
                         let period = cycles.period as f64 * secs_per_sample;
-                        ui.label(format!("Freq {}", format_si(1.0 / period, "Hz")));
+                        let freq = format_si(1.0 / period, "Hz");
+                        measurement(ui, "Freq", &freq, "888.888 kHz");
                         ui.separator();
-                        ui.label(format!("Period {}", format_si(period, "s")));
+                        measurement(ui, "Period", &format_si(period, "s"), "888.888 ms");
                         ui.separator();
-                        ui.label(format!("Duty {:.1} %", cycles.duty * 100.0));
+                        let duty = format!("{:.1} %", cycles.duty * 100.0);
+                        measurement(ui, "Duty", &duty, "100.0 %");
                     }
                     None => {
                         ui.weak("Freq —").on_hover_text(
@@ -1898,6 +1979,55 @@ fn function_name(function: &DeviceFunction) -> &'static str {
         DeviceFunction::DMM => "Multimeter",
         DeviceFunction::AWG => "Generator",
     }
+}
+
+/// Of how many captures the spectrum can be the mean.
+const SPECTRUM_CAPTURES: [usize; 4] = [1, 4, 16, 64];
+
+fn spectrum_captures_label(captures: usize) -> String {
+    match captures {
+        0 | 1 => "Off".to_owned(),
+        captures => format!("{captures} captures"),
+    }
+}
+
+/// As wide as what `format_volts` makes gets, with a sign and without one,
+/// and what `format_math` makes of volts squared.
+const WIDEST_VOLTS: &str = "-888 mV";
+const WIDEST_VOLTS_POSITIVE: &str = "888 mV";
+const WIDEST_MATH: &str = "-88.8888 V²";
+
+/// A measurement in a row of them, in room enough for `widest`, the name at
+/// the left of it and the value at the right: a value that gets longer or
+/// shorter from one capture to the next, a sign coming and going, is neither
+/// to push the ones after it about nor to move its own last digits.
+fn measurement(ui: &mut egui::Ui, name: &str, value: &str, widest: &str) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let width_of = |text: String| {
+        ui.painter()
+            .layout_no_wrap(text, font.clone(), color)
+            .size()
+            .x
+    };
+    let width = width_of(format!("{name} {widest}")).max(width_of(format!("{name} {value}")));
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        name,
+        font.clone(),
+        color,
+    );
+    painter.text(
+        rect.right_center(),
+        egui::Align2::RIGHT_CENTER,
+        value,
+        font,
+        color,
+    );
 }
 
 /// Formats a value in a base unit with a fitting prefix: `0.0123` V as

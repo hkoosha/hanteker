@@ -1,6 +1,8 @@
 //! What is computed from the captured traces: the math trace and the
 //! spectrum.
 
+use std::collections::VecDeque;
+
 use crate::screen::{MATH_CHANNEL, Trace};
 
 /// What the math trace is made of the two channels.
@@ -167,10 +169,17 @@ pub fn spectrum(samples: &[f32], rate: f64) -> Option<Spectrum> {
         })
         .collect();
 
+    let step = rate / count as f64;
+    let peak = peak_of(&db, step);
+    Some(Spectrum { db, step, peak })
+}
+
+/// Frequency in Hz and level of the highest peak of levels `step` Hz apart.
+fn peak_of(db: &[f32], step: f64) -> Option<(f64, f32)> {
     // The highest bin. A sine between two bins shows in both, lower than it
     // is: with a Hann window, the ratio of the two tells where between them
     // it is and how much it lost.
-    let peak = (1..db.len() - 1)
+    (1..db.len().saturating_sub(1))
         .max_by(|&a, &b| db[a].total_cmp(&db[b]))
         .filter(|&bin| db[bin] > FLOOR_DB)
         .map(|bin| {
@@ -189,16 +198,73 @@ pub fn spectrum(samples: &[f32], rate: f64) -> Option<Spectrum> {
                 1.0
             };
             (
-                (bin as f64 + towards * shift) * rate / count as f64,
+                (bin as f64 + towards * shift) * step,
                 top + 20.0 * lost.log10() as f32,
             )
-        });
+        })
+}
 
-    Some(Spectrum {
-        db,
-        step: rate / count as f64,
-        peak,
-    })
+/// The spectra of the last captures, to show their mean: what is in one
+/// capture and not in the next, noise and what an edge that falls between
+/// two samples makes of a signal, evens out.
+#[derive(Default)]
+pub struct SpectrumAverage {
+    /// The squares of the RMS values of each spectrum, the oldest first.
+    powers: VecDeque<Vec<f32>>,
+    step: f64,
+}
+
+impl SpectrumAverage {
+    pub fn clear(&mut self) {
+        self.powers.clear();
+    }
+
+    /// How many spectra the mean is of.
+    pub fn count(&self) -> usize {
+        self.powers.len()
+    }
+
+    /// Takes one more spectrum and keeps no more than the last `most`. One
+    /// of other frequencies than those before starts the mean anew.
+    pub fn add(&mut self, spectrum: &Spectrum, most: usize) {
+        let same = self
+            .powers
+            .back()
+            .is_some_and(|last| last.len() == spectrum.db.len() && self.step == spectrum.step);
+        if !same {
+            self.powers.clear();
+        }
+        self.step = spectrum.step;
+        self.powers.push_back(
+            spectrum
+                .db
+                .iter()
+                .map(|&db| 10f32.powf(db / 10.0))
+                .collect(),
+        );
+        while self.powers.len() > most.max(1) {
+            self.powers.pop_front();
+        }
+    }
+
+    /// The mean of what was taken: of the powers, as the levels are of RMS
+    /// values.
+    pub fn spectrum(&self) -> Option<Spectrum> {
+        let bins = self.powers.back()?.len();
+        let db: Vec<f32> = (0..bins)
+            .map(|bin| {
+                let power: f32 = self.powers.iter().map(|powers| powers[bin]).sum::<f32>()
+                    / self.powers.len() as f32;
+                (10.0 * power.log10()).max(FLOOR_DB)
+            })
+            .collect();
+        let peak = peak_of(&db, self.step);
+        Some(Spectrum {
+            db,
+            step: self.step,
+            peak,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +333,41 @@ mod tests {
         // Nothing of the 1 V, and little far off the sine.
         assert!(spectrum.db[0] < -60.0);
         assert!(spectrum.db[300] < -60.0);
+    }
+
+    #[test]
+    fn spectrum_average() {
+        let sine = |amplitude: f32| -> Vec<f32> {
+            (0..1200)
+                .map(|i| amplitude * (i as f32 * std::f32::consts::TAU * 60.0 / 1000.0).sin())
+                .collect()
+        };
+        let mut average = SpectrumAverage::default();
+        assert!(average.spectrum().is_none());
+
+        // 1 V and 7 V of amplitude: the mean of their powers is that of 5 V.
+        average.add(&spectrum(&sine(1.0), 1000.0).unwrap(), 4);
+        average.add(&spectrum(&sine(7.0), 1000.0).unwrap(), 4);
+        assert_eq!(average.count(), 2);
+        let mean = average.spectrum().unwrap();
+        let (frequency, level) = mean.peak.unwrap();
+        assert!((frequency - 60.0).abs() < 0.01, "{frequency}");
+        let five = 20.0 * (5.0 * std::f32::consts::FRAC_1_SQRT_2).log10();
+        assert!((level - five).abs() < 0.02, "{level}");
+
+        // No more than the last ones are kept.
+        for _ in 0..4 {
+            average.add(&spectrum(&sine(1.0), 1000.0).unwrap(), 4);
+        }
+        assert_eq!(average.count(), 4);
+        let (_, level) = average.spectrum().unwrap().peak.unwrap();
+        assert!((level + 3.01).abs() < 0.02, "{level}");
+
+        // Other frequencies: nothing of what was before stays.
+        average.add(&spectrum(&sine(1.0), 2000.0).unwrap(), 4);
+        assert_eq!(average.count(), 1);
+        average.clear();
+        assert!(average.spectrum().is_none());
     }
 
     #[test]
