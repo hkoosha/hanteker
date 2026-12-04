@@ -92,6 +92,9 @@ What the device does that is not obvious:
   samples over its settings and saves them: the menus of the trigger and
   the cursors go wrong until `Recall Default`. Only `reset_capture_state`
   gets it out of a half read capture. No more than 6144 bytes either.
+- One capture in a hundred or two of a single channel has the samples in
+  every second byte only, 0 between them. It is so in the memory of the
+  device, read again it is the same. The GUI drops these.
 - A capture does not say which channels it is of. After a channel is turned
   on or off, some of the next ones are still in the old layout.
 - While the scope is stopped, turning a channel on or off only takes effect

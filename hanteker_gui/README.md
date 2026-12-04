@@ -18,7 +18,7 @@ switched to that: its reading is shown with minimum, maximum and average.
 While it runs the device is locked, its keys and its screen are off. It then
 has nothing to do but to answer, and sends captures about a hundred times as
 fast. `Stop` unlocks it, and leaves the scope running or stopped as it was
-before. `Single` takes one capture and leaves the scope stopped with it, and
+before; so does an error that stops it. `Single` takes one capture and leaves the scope stopped with it, and
 so does `Run` if the trigger mode is `Single`.
 
 The device has four or five captures in a second, whatever is done here: so
