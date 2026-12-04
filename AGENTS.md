@@ -121,7 +121,7 @@ one: say so when a change was not tried on hardware.
 
 ## Working with the device
 
-- Tested with a Hantek 2C72, on Linux and macOS.
+- Tested with a Hantek 2C72, on Linux, macOS and Windows.
 - Only one program can have the device. See that no `hanteker_gui` or
   `hanteker_cli` of the user is running before using it.
 - Leave it as it was found: unlocked, its settings as they were. Read the

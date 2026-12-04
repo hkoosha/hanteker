@@ -18,7 +18,7 @@ each of the commands too.
 There is a GUI as well: `hanteker_gui`, in the
 [same repository](https://github.com/hkoosha/hanteker).
 
-Tested with a Hantek 2C72, on Linux and Mac.
+Tested with a Hantek 2C72, on Linux, macOS and Windows.
 
 ### Disclaimer
 I take no responsibility if this app breaks your oscilloscope! use at your own risk.
