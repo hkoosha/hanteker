@@ -85,7 +85,7 @@ pub(crate) struct ScopeCli {
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) time_offset: Option<f32>,
 
-    #[arg(long, value_name = "CHANNEL")]
+    #[arg(long, value_name = "CHANNEL", value_parser = channel_number())]
     pub(crate) trigger_source: Option<usize>,
 
     #[arg(long, value_enum)]
