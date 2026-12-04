@@ -79,24 +79,44 @@ fn interpolate(samples: &[f32], first: usize, count: usize, step: usize) -> Vec<
         return Vec::new();
     }
     let last = samples.len() as isize - 1;
+    // The weights are the same for every point at the same place between
+    // two samples: they are made once for each such place, not for each
+    // point, which is two sines for every sample that takes part in it.
+    const TAPS: usize = 2 * KERNEL_REACH as usize;
+    let kernels: Vec<[f32; TAPS]> = (1..step)
+        .map(|place| {
+            let fraction = place as f32 / step as f32;
+            let mut kernel = [0.0; TAPS];
+            for (weight, tap) in kernel.iter_mut().zip((1 - KERNEL_REACH)..=KERNEL_REACH) {
+                let distance = fraction - tap as f32;
+                *weight = sinc(distance) * sinc(distance / KERNEL_REACH as f32);
+            }
+            // The cut off kernel does not quite add up to one.
+            let sum: f32 = kernel.iter().sum();
+            kernel.map(|weight| weight / sum)
+        })
+        .collect();
+    let reach = KERNEL_REACH as usize;
     (0..(count - 1) * step + 1)
         .map(|point| {
             let base = first + point / step;
             if point % step == 0 {
                 return samples[base];
             }
-            let fraction = (point % step) as f32 / step as f32;
-            let mut sum = 0.0;
-            let mut weights = 0.0;
-            for tap in (1 - KERNEL_REACH)..=KERNEL_REACH {
-                let distance = fraction - tap as f32;
-                let weight = sinc(distance) * sinc(distance / KERNEL_REACH as f32);
-                let idx = (base as isize + tap).clamp(0, last) as usize;
-                sum += samples[idx] * weight;
-                weights += weight;
+            let kernel = &kernels[point % step - 1];
+            if base + 1 >= reach && base + reach < samples.len() {
+                let taps = &samples[base + 1 - reach..=base + reach];
+                return taps.iter().zip(kernel).map(|(s, w)| s * w).sum();
             }
-            // The cut off kernel does not quite add up to one.
-            sum / weights
+            // Near an end of the samples: the one at the end stands for
+            // those there are none of beyond it.
+            kernel
+                .iter()
+                .zip((1 - KERNEL_REACH)..=KERNEL_REACH)
+                .map(|(weight, tap)| {
+                    samples[(base as isize + tap).clamp(0, last) as usize] * weight
+                })
+                .sum()
         })
         .collect()
 }

@@ -80,11 +80,16 @@ pub fn cycles(samples: &[f32]) -> Option<Cycles> {
         return None;
     }
     let span = last - first;
+    // Both are in the order they came in: the fall of a period is looked
+    // for from where that of the one before was found, not from the start,
+    // which of the hundreds of periods of noise is their number squared.
+    let mut falls = falling.iter().copied().peekable();
     let above: f32 = rising
         .windows(2)
         .filter_map(|pair| {
-            let fall = falling.iter().find(|&&f| f > pair[0] && f < pair[1])?;
-            Some(fall - pair[0])
+            while falls.next_if(|&fall| fall <= pair[0]).is_some() {}
+            let fall = *falls.peek()?;
+            (fall < pair[1]).then(|| fall - pair[0])
         })
         .sum();
     Some(Cycles {
