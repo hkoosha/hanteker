@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use hanteker_lib::device::cfg::DeviceFunction;
 use hanteker_lib::device::usb::HantekUsbError;
-use hanteker_lib::models::hantek2d42::{
-    AwgReadback, DmmReading, FirmwarePatch, Hantek2D42, Hantek2D42Error, RawScopeSettings,
+use hanteker_lib::models::hantek2xx2::{
+    AwgReadback, DmmReading, FirmwarePatch, Hantek2xx2, Hantek2xx2Error, RawScopeSettings,
     RestartTiming, model_name,
 };
 use log::{debug, warn};
@@ -374,7 +374,7 @@ struct Worker {
     done: Arc<AtomicBool>,
     ctx: egui::Context,
     usb: Option<rusb::Context>,
-    device: Option<Hantek2D42>,
+    device: Option<Hantek2xx2>,
     acquire: Acquire,
     /// How many of the next captures are not to be trusted: see
     /// [`SUSPECT_CAPTURES`].
@@ -407,10 +407,10 @@ struct Worker {
     dmm_failing: bool,
 }
 
-fn is_timeout(error: &Hantek2D42Error) -> bool {
+fn is_timeout(error: &Hantek2xx2Error) -> bool {
     matches!(
         error,
-        Hantek2D42Error::HantekUsbError {
+        Hantek2xx2Error::HantekUsbError {
             error: HantekUsbError::ReadError {
                 error: rusb::Error::Timeout
             },
@@ -419,11 +419,11 @@ fn is_timeout(error: &Hantek2D42Error) -> bool {
     )
 }
 
-fn is_device_gone(error: &Hantek2D42Error) -> bool {
+fn is_device_gone(error: &Hantek2xx2Error) -> bool {
     use HantekUsbError::{ReadError, WriteError};
     matches!(
         error,
-        Hantek2D42Error::HantekUsbError {
+        Hantek2xx2Error::HantekUsbError {
             error: ReadError {
                 error: rusb::Error::NoDevice | rusb::Error::Io
             } | WriteError {
@@ -640,7 +640,7 @@ impl Worker {
 
     /// Makes sure the scope is running, remembering whether it was, and locks
     /// the device.
-    fn begin_acquiring(&mut self) -> Result<(), Hantek2D42Error> {
+    fn begin_acquiring(&mut self) -> Result<(), Hantek2xx2Error> {
         let Some(device) = self.device.as_mut() else {
             return Ok(());
         };
@@ -660,7 +660,7 @@ impl Worker {
 
     /// Tells the device how to pulse its relays when it starts again after a
     /// capture, if its firmware can be told.
-    fn set_restart_timing(&mut self, timing: RestartTiming) -> Result<(), Hantek2D42Error> {
+    fn set_restart_timing(&mut self, timing: RestartTiming) -> Result<(), Hantek2xx2Error> {
         let Some(device) = self.device.as_mut() else {
             return Ok(());
         };
@@ -675,7 +675,7 @@ impl Worker {
 
     /// Leaves the scope the way it was before acquiring, running or stopped,
     /// or stopped in any case after a single capture, and unlocked.
-    fn end_acquiring(&mut self) -> Result<(), Hantek2D42Error> {
+    fn end_acquiring(&mut self) -> Result<(), Hantek2xx2Error> {
         // Other programs get the device as the stock firmware has it. Tried
         // first, but what follows is not to be left undone if it fails.
         let timing = self.set_restart_timing(RestartTiming::STOCK);
@@ -700,7 +700,7 @@ impl Worker {
         }
         let usb = self.usb.as_ref().unwrap();
 
-        let mut device = Hantek2D42::open(usb, USB_TIMEOUT).map_err(|e| e.to_string())?;
+        let mut device = Hantek2xx2::open(usb, USB_TIMEOUT).map_err(|e| e.to_string())?;
         device
             .usb
             .claim()
@@ -894,7 +894,7 @@ impl Worker {
             match action(device) {
                 Ok(()) => {}
                 // Not a failure of the device, and it goes on as before.
-                Err(Hantek2D42Error::FunctionNotAvailable { function }) => {
+                Err(Hantek2xx2Error::FunctionNotAvailable { function }) => {
                     self.emit(Event::FunctionUnavailable(function));
                 }
                 Err(error) => {
@@ -907,7 +907,7 @@ impl Worker {
 
     /// Reports an error and stops acquiring, leaving the device as `Stop`
     /// does; drops the device if it has gone away.
-    fn fail(&mut self, error: Hantek2D42Error) {
+    fn fail(&mut self, error: Hantek2xx2Error) {
         let was_acquiring = self.acquiring();
         let gone = is_device_gone(&error);
         self.acquire.mode = AcquireMode::Stop;

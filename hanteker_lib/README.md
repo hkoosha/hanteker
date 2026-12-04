@@ -6,10 +6,10 @@ and the generator.
 ```rust
 use std::time::Duration;
 
-use hanteker_lib::models::hantek2d42::Hantek2D42;
+use hanteker_lib::models::hantek2xx2::Hantek2xx2;
 
 let context = rusb::Context::new()?;
-let mut hantek = Hantek2D42::open(&context, Duration::from_millis(1000))?;
+let mut hantek = Hantek2xx2::open(&context, Duration::from_millis(1000))?;
 hantek.usb.claim()?;
 println!("{:?}", hantek.read_scope_settings()?);
 let samples = hantek.capture(&[1], 1200)?;

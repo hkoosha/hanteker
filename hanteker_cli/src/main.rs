@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use pretty_env_logger::formatted_builder;
 
-use hanteker_lib::models::hantek2d42::Hantek2D42;
+use hanteker_lib::models::hantek2xx2::Hantek2xx2;
 
 use crate::cli::{Cli, Commands, cli_parse};
 use crate::handler::{
@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
         handle_shell(&cli, sub);
     } else {
         let context = rusb::Context::new()?;
-        let mut hantek = Hantek2D42::open(&context, Duration::from_millis(cli.timeout))?;
+        let mut hantek = Hantek2xx2::open(&context, Duration::from_millis(cli.timeout))?;
         hantek.usb.claim()?;
         let cmd_result = handle_usb_command(&cli, &mut hantek);
         let release_result = hantek.usb.release();
@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn handle_usb_command(cli: &Cli, hantek: &mut Hantek2D42) -> anyhow::Result<()> {
+fn handle_usb_command(cli: &Cli, hantek: &mut Hantek2xx2) -> anyhow::Result<()> {
     match &cli.sub_commands {
         Commands::Awg(sub) => handle_awg(cli, sub, hantek)?,
         Commands::Device(sub) => handle_device(cli, sub, hantek)?,

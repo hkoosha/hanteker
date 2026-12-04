@@ -1,2 +1,2 @@
-pub mod hantek2d42;
-pub(crate) mod hantek2d42_codes;
+pub mod hantek2xx2;
+pub(crate) mod hantek2xx2_codes;

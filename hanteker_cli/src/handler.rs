@@ -4,7 +4,7 @@ use std::{env, io};
 use anyhow::bail;
 use clap_complete::generate;
 use hanteker_lib::device::cfg::DeviceFunction;
-use hanteker_lib::models::hantek2d42::{CAPTURE_MAX, Hantek2D42};
+use hanteker_lib::models::hantek2xx2::{CAPTURE_MAX, Hantek2xx2};
 use log::warn;
 
 use crate::cli::{AwgCli, CaptureCli, ChannelCli, Cli, DeviceCli, ScopeCli, ShellCli, cli_command};
@@ -17,7 +17,7 @@ pub(crate) fn handle_shell(_parent: &Cli, s: &ShellCli) {
     generate(s.shell, &mut cli_command(), name, &mut io::stdout());
 }
 
-pub(crate) fn handle_print(_parent: &Cli, hantek: &mut Hantek2D42) -> anyhow::Result<()> {
+pub(crate) fn handle_print(_parent: &Cli, hantek: &mut Hantek2xx2) -> anyhow::Result<()> {
     println!("{}", hantek.usb.pretty_printed_device_info());
     Ok(())
 }
@@ -25,7 +25,7 @@ pub(crate) fn handle_print(_parent: &Cli, hantek: &mut Hantek2D42) -> anyhow::Re
 pub(crate) fn handle_device(
     _parent: &Cli,
     cli: &DeviceCli,
-    hantek: &mut Hantek2D42,
+    hantek: &mut Hantek2xx2,
 ) -> anyhow::Result<()> {
     if cli.start && cli.stop {
         bail!("must not specify start and stop at the same time.");
@@ -48,7 +48,7 @@ pub(crate) fn handle_device(
 pub(crate) fn handle_scope(
     _parent: &Cli,
     cli: &ScopeCli,
-    hantek: &mut Hantek2D42,
+    hantek: &mut Hantek2xx2,
 ) -> anyhow::Result<()> {
     if cli.force_mode {
         hantek.set_device_function(DeviceFunction::Scope)?;
@@ -80,7 +80,7 @@ pub(crate) fn handle_scope(
 pub(crate) fn handle_channel(
     _parent: &Cli,
     cli: &ChannelCli,
-    hantek: &mut Hantek2D42,
+    hantek: &mut Hantek2xx2,
 ) -> anyhow::Result<()> {
     if cli.force_mode {
         hantek.set_device_function(DeviceFunction::Scope)?;
@@ -122,7 +122,7 @@ pub(crate) fn handle_channel(
 pub(crate) fn handle_capture(
     _parent: &Cli,
     cli: &CaptureCli,
-    hantek: &mut Hantek2D42,
+    hantek: &mut Hantek2xx2,
 ) -> anyhow::Result<()> {
     // Each channel once, `-c 1 -c 1` being one.
     let mut channels = cli.channel.clone();
@@ -172,7 +172,7 @@ pub(crate) fn handle_capture(
 pub(crate) fn handle_awg(
     parent: &Cli,
     cli: &AwgCli,
-    hantek: &mut Hantek2D42,
+    hantek: &mut Hantek2xx2,
 ) -> anyhow::Result<()> {
     if (cli.duty_trap_high.is_some() || cli.duty_trap_low.is_some() || cli.duty_trap_rise.is_some())
         && (cli.duty_trap_high.is_none()
