@@ -329,6 +329,7 @@ mod tests {
             curve: Vec::new(),
             curve_step: 0,
             whole: divs.to_vec(),
+            clipped: false,
         }
     }
 

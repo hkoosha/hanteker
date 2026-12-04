@@ -3,6 +3,9 @@
 
 use std::time::{Duration, Instant};
 
+use crate::analysis::{Math, Volts};
+use crate::screen::{MATH_CHANNEL, Trace};
+
 /// A signal has to span this much, in divisions, to be measured: less is
 /// noise as likely as not.
 const MIN_SPAN: f32 = 0.3;
@@ -107,6 +110,64 @@ pub fn rms(samples: &[f32], cycles: Option<&Cycles>, convert: impl Fn(f32) -> f3
     }
     let sum: f32 = part.iter().map(|&v| convert(v).powi(2)).sum();
     Some((sum / part.len() as f32).sqrt())
+}
+
+/// Where each measurement is in a [`Row`] of [`rows`]. The math trace has
+/// the first four.
+pub const PP: usize = 0;
+pub const MEAN: usize = 1;
+pub const MIN: usize = 2;
+pub const MAX: usize = 3;
+pub const RMS: usize = 4;
+pub const PERIOD: usize = 5;
+pub const DUTY: usize = 6;
+
+/// Simple measurements of what is on the screen: a row for each trace, in
+/// volts and seconds, of the channels with `volts` for each and
+/// `secs_per_div`.
+pub fn rows(
+    traces: &[Trace],
+    volts: impl Fn(usize) -> Volts,
+    secs_per_div: f64,
+    math: Option<&Math>,
+) -> Vec<Row> {
+    // Of a trace with zero at `zero` divisions and `per_div` to the
+    // division.
+    let min_max_mean = |trace: &Trace, zero: f32, per_div: f32| {
+        let (min, max, mean) = trace.min_max_mean()?;
+        let level = |div: f32| Some(((div - zero) * per_div) as f64);
+        Some(vec![
+            Some(((max - min) * per_div) as f64),
+            level(mean),
+            level(min),
+            level(max),
+        ])
+    };
+    let mut rows = Vec::new();
+    if let Some(math) = math
+        && let Some(values) = min_max_mean(&math.trace, 0.0, math.per_div)
+    {
+        rows.push((MATH_CHANNEL, values));
+    }
+    for trace in traces {
+        let secs_per_sample = secs_per_div / trace.per_div as f64;
+        let channel = volts(trace.channel);
+        let to_volts = |div: f32| (div - channel.offset_div) * channel.per_div;
+        let Some(mut values) = min_max_mean(trace, channel.offset_div, channel.per_div) else {
+            continue;
+        };
+        let cycles = cycles(&trace.divs);
+        let rms = rms(&trace.divs, cycles.as_ref(), to_volts);
+        values.extend([
+            rms.map(f64::from),
+            cycles
+                .as_ref()
+                .map(|cycles| cycles.period as f64 * secs_per_sample),
+            cycles.as_ref().map(|cycles| cycles.duty as f64),
+        ]);
+        rows.push((trace.channel, values));
+    }
+    rows
 }
 
 /// How often the measurements change: more often than this they can not be
@@ -248,6 +309,77 @@ mod tests {
         };
         let rms = rms(&samples, Some(&cycles), |v| v).unwrap();
         assert!(close(rms, 0.5f32.sqrt(), 1e-6), "{rms}");
+    }
+
+    fn trace(channel: usize, divs: Vec<f32>, per_div: f32) -> Trace {
+        Trace {
+            channel,
+            whole: divs.clone(),
+            divs,
+            per_div,
+            start_div: 0.0,
+            curve: Vec::new(),
+            curve_step: 0,
+            clipped: false,
+        }
+    }
+
+    /// 600 samples of a square 2 divisions high from 0 up, 50 samples a
+    /// period, half of it high.
+    fn square() -> Vec<f32> {
+        (0..600)
+            .map(|i| if i % 50 < 25 { 2.0 } else { 0.0 })
+            .collect()
+    }
+
+    #[test]
+    fn rows_in_volts_and_seconds() {
+        // Zero a division up, 0.5 V a division at a 10x probe: ±0.5 V.
+        let volts = |_| Volts {
+            offset_div: 1.0,
+            per_div: 0.5,
+        };
+        // 1 ms a division, 100 samples a division: 10 µs a sample.
+        let rows = rows(&[trace(2, square(), 100.0)], volts, 1e-3, None);
+        assert_eq!(rows.len(), 1);
+        let (channel, values) = &rows[0];
+        assert_eq!(*channel, 2);
+        let value = |at: usize| values[at].unwrap();
+        assert!((value(PP) - 1.0).abs() < 1e-9);
+        assert!(value(MEAN).abs() < 1e-9);
+        assert!((value(MIN) + 0.5).abs() < 1e-9);
+        assert!((value(MAX) - 0.5).abs() < 1e-9);
+        assert!((value(RMS) - 0.5).abs() < 1e-6);
+        assert!((value(PERIOD) - 500e-6).abs() < 1e-9, "{}", value(PERIOD));
+        assert!((value(DUTY) - 0.5).abs() < 0.01);
+
+        // At 5 ns a division the device has a sample every 4 ns: 1.25 a
+        // division.
+        let fast = super::rows(&[trace(1, square(), 1.25)], volts, 5e-9, None);
+        let period = fast[0].1[PERIOD].unwrap();
+        assert!((period - 200e-9).abs() < 1e-15, "{period}");
+    }
+
+    #[test]
+    fn rows_of_math() {
+        let math = Math {
+            trace: trace(MATH_CHANNEL, square(), 100.0),
+            per_div: 3.0,
+            unit: "V²",
+        };
+        let volts = |_| Volts {
+            offset_div: 0.0,
+            per_div: 1.0,
+        };
+        let rows = rows(&[], volts, 1e-3, Some(&math));
+        assert_eq!(rows.len(), 1);
+        let (channel, values) = &rows[0];
+        assert_eq!(*channel, MATH_CHANNEL);
+        // Its zero is in the middle of the screen; no RMS, period or duty.
+        assert_eq!(values.len(), 4);
+        assert_eq!(values[PP], Some(6.0));
+        assert_eq!(values[MAX], Some(6.0));
+        assert_eq!(values[MIN], Some(0.0));
     }
 
     #[test]

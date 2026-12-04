@@ -469,11 +469,6 @@ impl AwgSettings {
     }
 }
 
-/// Volts per division for a scale setting.
-pub fn scale_volts(scale: &Scale) -> f32 {
-    scale.raw_value()
-}
-
 pub fn probe_factor(probe: &Probe) -> f32 {
     match probe {
         Probe::X1 => 1.0,
@@ -545,7 +540,7 @@ pub fn pretty_unit(value: &impl Display) -> String {
 /// What a division of a channel is worth with its probe, the way the device
 /// shows it: `10 V` for 1 V with a x10 probe.
 pub fn format_scale(scale: &Scale, probe: &Probe) -> String {
-    let millivolts = (scale_volts(scale) * probe_factor(probe) * 1000.0).round() as u64;
+    let millivolts = (scale.raw_value() * probe_factor(probe) * 1000.0).round() as u64;
     match millivolts {
         0..1_000 => format!("{} mV", millivolts),
         1_000..1_000_000 => format!("{} V", millivolts / 1_000),
