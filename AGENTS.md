@@ -21,9 +21,9 @@ A cargo workspace of three crates, edition 2024, all of the same version.
   device with rusb, bulk reads and writes.
 - `device/cmd.rs`: `HantekCommandBuilder`, which puts a command together.
 - `device/cfg.rs`: the enums of what can be set (`Scale`, `TimeScale`,
-  `Coupling`, `TriggerMode`, `DmmMode`, ...) and `HantekConfig`, what the
-  library believes the device is set to. With the `cli` feature the enums
-  are clap value enums.
+  `Coupling`, `TriggerMode`, `DmmMode`, ...). The library keeps no copy of
+  what the device is set to: it reads it back. With the `cli` feature the
+  enums are clap value enums.
 - `models/hantek2d42_codes.rs`: the numbers of the protocol, with what is
   known about each. Read its comments before sending anything new.
 - `models/hantek2d42.rs`: `Hantek2D42`, one method for each thing the device

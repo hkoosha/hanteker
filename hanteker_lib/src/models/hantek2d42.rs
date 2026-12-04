@@ -5,8 +5,7 @@ use rusb::Context;
 use thiserror::Error;
 
 use crate::device::cfg::{
-    Adjustment, AwgType, Coupling, DeviceFunction, DmmMode, HantekConfig, Probe, RunningStatus,
-    Scale, TimeScale, TrapDuty, TriggerMode, TriggerSlope,
+    AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
 use crate::device::cmd::{HantekCommandBuilder, RawCommand};
 use crate::device::usb::{HantekUsbDevice, HantekUsbError};
@@ -70,10 +69,10 @@ pub enum Hantek2D42Error {
         failed_action: &'static str,
     },
 
-    #[error("missing or bad channel adjustment")]
+    #[error("channel offset out of range: it has to be on the screen of the device")]
     ChannelAdjustmentError,
 
-    #[error("missing or bad time offset adjustment")]
+    #[error("time offset out of range: it has to be on the screen of the device")]
     TimeOffsetAdjustmentError,
 
     #[error("trigger level out of range: it has to be on the screen of the device")]
@@ -234,6 +233,9 @@ pub struct AwgReadback {
 const UNITS_PER_DIV: f32 = 25.0;
 /// The highest position on the screen: its top. The middle is 100.
 const POSITION_MAX: f32 = 200.0;
+/// The right edge of the screen as a time offset, 12 divisions from its
+/// left edge. The middle is 150.
+const TIME_POSITION_MAX: f32 = 300.0;
 
 /// Volts per division on the screen of the device for a channel, or `None`
 /// if its settings are none that are known.
@@ -249,24 +251,44 @@ fn volts_per_div(channel: &RawChannelSettings) -> Option<f32> {
     Some(scale * probe)
 }
 
-/// The position on the screen of a trigger level of `volts` on `channel`,
-/// `None` if it is not on the screen, and the volts that the top and the
-/// bottom of the screen are.
-fn trigger_level_position(
-    channel: &RawChannelSettings,
-    volts: f32,
-) -> Option<(Option<u8>, Adjustment)> {
+/// The position on the screen of a trigger level of `volts` on `channel`:
+/// `Some(None)` if it is not on the screen, `None` if the settings of the
+/// channel are none that are known.
+fn trigger_level_position(channel: &RawChannelSettings, volts: f32) -> Option<Option<u8>> {
     let volts_per_unit = volts_per_div(channel)? / UNITS_PER_DIV;
-    let zero = channel.offset as f32;
-    let adjustment = Adjustment::new(
-        (POSITION_MAX - zero) * volts_per_unit,
-        -zero * volts_per_unit,
-    );
-    let position = (zero + volts / volts_per_unit).round();
-    let position = (0.0..=POSITION_MAX)
+    let position = (channel.offset as f32 + volts / volts_per_unit).round();
+    Some(
+        (0.0..=POSITION_MAX)
+            .contains(&position)
+            .then_some(position as u8),
+    )
+}
+
+/// The position on the screen, 0 to 200, at which `channel` has its zero
+/// for it to be `volts` above the middle of the screen; `None` if that is
+/// not on the screen, or the settings of the channel are none that are known.
+fn channel_offset_position(channel: &RawChannelSettings, volts: f32) -> Option<u8> {
+    let volts_per_unit = volts_per_div(channel)? / UNITS_PER_DIV;
+    let position = (POSITION_MAX / 2.0 + volts / volts_per_unit).round();
+    (0.0..=POSITION_MAX)
         .contains(&position)
-        .then_some(position as u8);
-    Some((position, adjustment))
+        .then_some(position as u8)
+}
+
+/// The time offset, 0 to 300, that has the trigger point `secs` to the right
+/// of the middle of the screen at the time scale of the code `time_scale`;
+/// `None` if that is not on the screen, or the time scale is not known.
+fn time_offset_position(time_scale: u8, secs: f32) -> Option<u16> {
+    // The codes of the time scales are in their order, from 5 ns up.
+    let secs_per_div = TimeScale::my_iter()
+        .nth(time_scale as usize)?
+        .secs_per_div();
+    let position = (TIME_POSITION_MAX as f64 / 2.0
+        + secs as f64 / secs_per_div * UNITS_PER_DIV as f64)
+        .round();
+    (0.0..=TIME_POSITION_MAX as f64)
+        .contains(&position)
+        .then_some(position as u16)
 }
 
 /// The settings in the reply to `SCOPE_READ_SETTINGS`, of which the length
@@ -438,7 +460,8 @@ impl std::fmt::Display for DmmReading {
 
 pub struct Hantek2D42 {
     pub usb: HantekUsbDevice,
-    config: HantekConfig,
+    /// How long a capture is waited for.
+    timeout: Duration,
     /// Whether the device's position in the capture data is known to be at
     /// the start, see [`Hantek2D42::reset_capture_state`].
     capture_synced: bool,
@@ -450,10 +473,10 @@ pub struct Hantek2D42 {
 }
 
 impl Hantek2D42 {
-    pub fn new(usb: HantekUsbDevice, config: HantekConfig) -> Self {
+    pub fn new(usb: HantekUsbDevice, timeout: Duration) -> Self {
         Self {
             usb,
-            config,
+            timeout,
             capture_synced: false,
             patch: None,
         }
@@ -465,16 +488,10 @@ impl Hantek2D42 {
                 error,
                 failed_action: "device open",
             })?;
-        let mut config = HantekConfig::new(NUM_CHANNELS);
-        config.timeout = Some(timeout);
-        Ok(Self::new(usb, config))
+        Ok(Self::new(usb, timeout))
     }
 
     // ================================================================= DEVICE
-
-    pub fn get_config(&self) -> &HantekConfig {
-        &self.config
-    }
 
     pub fn start(&mut self) -> Result<(), Hantek2D42Error> {
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
@@ -488,9 +505,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "sending Start command to device",
             })
-            .map(|_| {
-                self.config.running_status = Some(RunningStatus::Start);
-            })
+            .map(|_| ())
     }
 
     pub fn stop(&mut self) -> Result<(), Hantek2D42Error> {
@@ -505,9 +520,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "sending Stop command to device",
             })
-            .map(|_| {
-                self.config.running_status = Some(RunningStatus::Stop);
-            })
+            .map(|_| ())
     }
 
     /// Switches the device to one of its functions.
@@ -553,13 +566,9 @@ impl Hantek2D42 {
 
         match actual {
             Some(actual) if actual != function => {
-                self.config.device_function = Some(actual);
                 Err(Hantek2D42Error::FunctionNotAvailable { function })
             }
-            _ => {
-                self.config.device_function = Some(function);
-                Ok(())
-            }
+            _ => Ok(()),
         }
     }
 
@@ -910,9 +919,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "enabling channel",
             })
-            .map(|_| {
-                self.config.enabled_channels.insert(channel_no, Some(true));
-            })
+            .map(|_| ())
     }
 
     pub fn disable_channel(&mut self, channel_no: usize) -> Result<(), Hantek2D42Error> {
@@ -933,9 +940,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "disabling channel",
             })
-            .map(|_| {
-                self.config.enabled_channels.insert(channel_no, Some(false));
-            })
+            .map(|_| ())
     }
 
     pub fn set_channel_coupling(
@@ -964,11 +969,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting channel coupling",
             })
-            .map(|_| {
-                self.config
-                    .channel_coupling
-                    .insert(channel_no, Some(coupling));
-            })
+            .map(|_| ())
     }
 
     pub fn set_channel_probe(
@@ -998,9 +999,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting chanel probe",
             })
-            .map(|_| {
-                self.config.channel_probe.insert(channel_no, Some(probe));
-            })
+            .map(|_| ())
     }
 
     pub fn set_channel_scale(
@@ -1036,50 +1035,28 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting channel scale",
             })
-            .map(|_| {
-                self.config.channel_offset_adjustment.insert(
-                    channel_no,
-                    Some(Adjustment::new(
-                        4.0 * scale.raw_value(),
-                        -4.0 * scale.raw_value(),
-                    )),
-                );
-                self.config.channel_scale.insert(channel_no, Some(scale));
-            })
+            .map(|_| ())
     }
 
+    /// Moves the zero of a channel to `volts` above the middle of the screen,
+    /// at the scale and the probe the channel has on the device now.
     pub fn set_channel_offset_with_auto_adjustment(
         &mut self,
         channel_no: usize,
-        offset: f32,
+        volts: f32,
     ) -> Result<(), Hantek2D42Error> {
-        if offset.is_nan() || offset.is_infinite() {
-            panic!(
-                "invalid value for channel offset, channel_no={}, offset={}",
-                channel_no, offset
-            );
-        }
-        // TODO sanitize offset value range.
-
-        let adjustment = self.config.channel_offset_adjustment[&channel_no].as_ref();
-        if adjustment.is_none() {
+        self.assert_channel_no(channel_no);
+        if !volts.is_finite() {
             return Err(Hantek2D42Error::ChannelAdjustmentError);
         }
-        let adjustment = adjustment.unwrap();
-        if !adjustment.are_limits_sane() || adjustment.limits_are_zero() {
-            return Err(Hantek2D42Error::ChannelAdjustmentError);
-        }
-
-        let dev_offset = {
-            let mut dev_offset = offset - adjustment.lower;
-            dev_offset *= 200.0;
-            dev_offset /= adjustment.upper - adjustment.lower;
-            dev_offset
-        };
-
-        self.set_channel_offset(channel_no, dev_offset as u8)
+        let settings = self.read_scope_settings()?;
+        let position = channel_offset_position(&settings.channels[channel_no - 1], volts)
+            .ok_or(Hantek2D42Error::ChannelAdjustmentError)?;
+        self.set_channel_offset(channel_no, position)
     }
 
+    /// Sets the position of the zero of a channel as the device keeps it: 0
+    /// to 200, 100 being the middle of the screen, 25 units per division.
     pub fn set_channel_offset(
         &mut self,
         channel_no: usize,
@@ -1103,11 +1080,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting channel offset",
             })
-            .map(|_| {
-                self.config
-                    .channel_offset
-                    .insert(channel_no, Some(offset as f32));
-            })
+            .map(|_| ())
     }
 
     pub fn channel_enable_bandwidth_limit(
@@ -1131,11 +1104,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "enabling channel bandwidth limit",
             })
-            .map(|_| {
-                self.config
-                    .channel_bandwidth_limit
-                    .insert(channel_no, Some(true));
-            })
+            .map(|_| ())
     }
 
     pub fn channel_disable_bandwidth_limit(
@@ -1159,11 +1128,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "disabling channel bandwidth limit",
             })
-            .map(|_| {
-                self.config
-                    .channel_bandwidth_limit
-                    .insert(channel_no, Some(false));
-            })
+            .map(|_| ())
     }
 
     /// Captures `num_samples` samples for each of `channels`.
@@ -1197,7 +1162,7 @@ impl Hantek2D42 {
             panic!("no channel selected for capture");
         }
 
-        let deadline = Instant::now() + self.config.timeout.unwrap_or(Duration::from_secs(1));
+        let deadline = Instant::now() + self.timeout;
         loop {
             match self.try_capture(num_samples * num_channels)? {
                 Some(data) => return Ok(data),
@@ -1520,42 +1485,27 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting time scale",
             })
-            .map(|_| {
-                self.config.time_offset_adjustment =
-                    Some(Adjustment::new(15.0 * (raw as f32), -15.0 * (raw as f32)));
-                self.config.time_scale = Some(time_scale);
-            })
+            .map(|_| ())
     }
 
+    /// Puts the trigger point `secs` to the right of the middle of the
+    /// screen, at the time scale the device has now.
     pub fn set_time_offset_with_auto_adjustment(
         &mut self,
-        time_offset: f32,
+        secs: f32,
     ) -> Result<(), Hantek2D42Error> {
-        if time_offset.is_nan() || time_offset.is_infinite() {
-            panic!("bad value for time_offset={}", time_offset);
-        }
-
-        let adjustment = self.config.time_offset_adjustment.as_ref();
-        if adjustment.is_none() {
+        if !secs.is_finite() {
             return Err(Hantek2D42Error::TimeOffsetAdjustmentError);
         }
-        let adjustment = adjustment.unwrap();
-        if !adjustment.are_limits_sane() || adjustment.limits_are_zero() {
-            return Err(Hantek2D42Error::TimeOffsetAdjustmentError);
-        }
-
-        // TODO somehow set upper 2 bytes to zero.
-        let dev_time_offset = {
-            let mut dev_time_offset = time_offset - adjustment.lower / 15.0 * 6.0;
-            dev_time_offset *= 15.0 * 2.0 * 25.0;
-            dev_time_offset /= adjustment.upper - adjustment.lower;
-            dev_time_offset = dev_time_offset.round();
-            dev_time_offset
-        };
-
-        self.set_time_offset(dev_time_offset as u32)
+        let settings = self.read_scope_settings()?;
+        let position = time_offset_position(settings.time_scale, secs)
+            .ok_or(Hantek2D42Error::TimeOffsetAdjustmentError)?;
+        self.set_time_offset(position as u32)
     }
 
+    /// Sets where the trigger point is as the device keeps it: from the left
+    /// edge of the screen, 0 to 300, 150 being its middle, 25 units per
+    /// division.
     pub fn set_time_offset(&mut self, time_offset: u32) -> Result<(), Hantek2D42Error> {
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(SCOPE_OFFSET_TIME)
@@ -1568,9 +1518,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting time offset",
             })
-            .map(|_| {
-                self.config.time_offset = Some(time_offset as f32);
-            })
+            .map(|_| ())
     }
 
     /// Makes the device trigger on a channel. The trigger level stays where
@@ -1590,11 +1538,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting trigger source",
             })
-            .map(|_| {
-                self.config.trigger_source_channel = Some(channel_no);
-                // Those of the other channel.
-                self.config.trigger_level_adjustment = None;
-            })
+            .map(|_| ())
     }
 
     pub fn set_trigger_slope(
@@ -1616,9 +1560,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting trigger slope",
             })
-            .map(|_| {
-                self.config.trigger_slope = Some(trigger_slope);
-            })
+            .map(|_| ())
     }
 
     pub fn set_trigger_mode(&mut self, trigger_mode: TriggerMode) -> Result<(), Hantek2D42Error> {
@@ -1637,9 +1579,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting trigger mode",
             })
-            .map(|_| {
-                self.config.trigger_mode = Some(trigger_mode);
-            })
+            .map(|_| ())
     }
 
     /// Sets the trigger level in volts, as the screen of the device reads
@@ -1667,9 +1607,8 @@ impl Hantek2D42 {
             .channels
             .get(settings.trigger_source as usize)
             .ok_or(Hantek2D42Error::TriggerLevelAdjustmentError)?;
-        let (position, adjustment) = trigger_level_position(channel, trigger_level)
+        let position = trigger_level_position(channel, trigger_level)
             .ok_or(Hantek2D42Error::TriggerLevelAdjustmentError)?;
-        self.config.trigger_level_adjustment = Some(adjustment);
         self.set_trigger_level(position.ok_or(Hantek2D42Error::TriggerLevelAdjustmentError)?)
     }
 
@@ -1691,7 +1630,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting trigger level",
             })
-            .map(|_| self.config.trigger_level = Some(trigger_level as f32))
+            .map(|_| ())
     }
 
     // ==================================================================== DMM
@@ -1804,9 +1743,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting awg mode",
             })
-            .map(|_| {
-                self.config.awg_type = Some(awg_type);
-            })
+            .map(|_| ())
     }
 
     /// Sets the frequency of the generator in Hz. The device takes it in any
@@ -1826,9 +1763,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting awg frequency",
             })
-            .map(|_| {
-                self.config.awg_frequency = Some(frequency);
-            })
+            .map(|_| ())
     }
 
     pub fn set_awg_amplitude(&mut self, amplitude: f32) -> Result<(), Hantek2D42Error> {
@@ -1851,9 +1786,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting awg amplitude",
             })
-            .map(|_| {
-                self.config.awg_amplitude = Some(amplitude);
-            })
+            .map(|_| ())
     }
 
     pub fn set_awg_offset(&mut self, offset: f32) -> Result<(), Hantek2D42Error> {
@@ -1876,9 +1809,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting awg offset",
             })
-            .map(|_| {
-                self.config.awg_offset = Some(offset);
-            })
+            .map(|_| ())
     }
 
     /// Sets the part of the period that the square is high, 0 to 1. As with
@@ -1899,9 +1830,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting awg square duty",
             })
-            .map(|_| {
-                self.config.awg_duty_square = Some(duty);
-            })
+            .map(|_| ())
     }
 
     pub fn set_awg_duty_ramp(&mut self, duty: f32) -> Result<(), Hantek2D42Error> {
@@ -1920,9 +1849,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting awg ramp duty",
             })
-            .map(|_| {
-                self.config.awg_duty_ramp = Some(duty);
-            })
+            .map(|_| ())
     }
 
     /// Sets the parts of a period the trapezoid rises, is high and falls,
@@ -1953,9 +1880,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "setting awg ramp duty",
             })
-            .map(|_| {
-                self.config.awg_duty_trap = Some(TrapDuty { high, low, rise });
-            })
+            .map(|_| ())
     }
 
     pub fn awg_start(&mut self) -> Result<(), Hantek2D42Error> {
@@ -1970,9 +1895,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "awg start",
             })
-            .map(|_| {
-                self.config.awg_running_status = Some(RunningStatus::Start);
-            })
+            .map(|_| ())
     }
 
     pub fn awg_stop(&mut self) -> Result<(), Hantek2D42Error> {
@@ -1987,9 +1910,7 @@ impl Hantek2D42 {
                 error,
                 failed_action: "awg stop",
             })
-            .map(|_| {
-                self.config.awg_running_status = Some(RunningStatus::Stop);
-            })
+            .map(|_| ())
     }
 
     /// Asks the device for one of the generator settings: the bytes of its
@@ -2221,7 +2142,7 @@ mod tests {
             scale: SCOPE_VAL_SCALE_500mV,
             offset: 75,
         };
-        let position = |volts| trigger_level_position(&channel, volts).unwrap().0;
+        let position = |volts| trigger_level_position(&channel, volts).unwrap();
         assert_eq!(position(0.0), Some(75));
         assert_eq!(position(5.0), Some(100));
         assert_eq!(position(-3.0), Some(60));
@@ -2230,13 +2151,53 @@ mod tests {
         assert_eq!(position(25.2), None);
         assert_eq!(position(-15.2), None);
 
-        let limits = trigger_level_position(&channel, 0.0).unwrap().1;
-        assert_eq!((limits.lower, limits.upper), (-15.0, 25.0));
-
         let unknown = RawChannelSettings {
             scale: 0x55,
             ..channel
         };
         assert!(trigger_level_position(&unknown, 0.0).is_none());
+    }
+
+    #[test]
+    fn channel_offset_in_volts() {
+        // 500 mV per division, x10 probe: 5 V per division, 0.2 V a unit.
+        let channel = RawChannelSettings {
+            enabled: true,
+            coupling: SCOPE_VAL_COUPLING_DC,
+            probe: SCOPE_VAL_PROBE_X10,
+            bandwidth_limit: false,
+            scale: SCOPE_VAL_SCALE_500mV,
+            offset: 75,
+        };
+        let position = |volts| channel_offset_position(&channel, volts);
+        assert_eq!(position(0.0), Some(100));
+        assert_eq!(position(5.0), Some(125));
+        assert_eq!(position(-3.0), Some(85));
+        // Rounded, not cut off.
+        assert_eq!(position(-3.15), Some(84));
+        assert_eq!(position(20.0), Some(200));
+        assert_eq!(position(-20.0), Some(0));
+        assert_eq!(position(20.2), None);
+        assert_eq!(position(-20.2), None);
+
+        let unknown = RawChannelSettings {
+            probe: 0x55,
+            ..channel
+        };
+        assert_eq!(channel_offset_position(&unknown, 0.0), None);
+    }
+
+    #[test]
+    fn time_offset_in_seconds() {
+        let at = |scale, secs| time_offset_position(scale, secs);
+        assert_eq!(at(SCOPE_VAL_SCALE_TIME_1ms, 0.0), Some(150));
+        assert_eq!(at(SCOPE_VAL_SCALE_TIME_1ms, 1e-3), Some(175));
+        assert_eq!(at(SCOPE_VAL_SCALE_TIME_1ms, -6e-3), Some(0));
+        assert_eq!(at(SCOPE_VAL_SCALE_TIME_1ms, 6e-3), Some(300));
+        assert_eq!(at(SCOPE_VAL_SCALE_TIME_1ms, 6.1e-3), None);
+        // At the fastest time scale too, which counts as 0.
+        assert_eq!(at(SCOPE_VAL_SCALE_TIME_5ns, -10e-9), Some(100));
+        assert_eq!(at(SCOPE_VAL_SCALE_TIME_500s, 1000.0), Some(200));
+        assert_eq!(at(0x55, 0.0), None);
     }
 }

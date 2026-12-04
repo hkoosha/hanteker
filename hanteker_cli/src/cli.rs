@@ -80,7 +80,9 @@ pub(crate) struct ScopeCli {
     #[arg(long, value_enum)]
     pub(crate) time_scale: Option<TimeScale>,
 
-    #[arg(long)]
+    /// Seconds from the middle of the screen to the trigger point, to the
+    /// right; at the time scale the device has after --time-scale
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) time_offset: Option<f32>,
 
     #[arg(long, value_name = "CHANNEL")]
@@ -120,7 +122,9 @@ pub(crate) struct ChannelCli {
     #[arg(long, value_enum)]
     pub(crate) scale: Option<Scale>,
 
-    #[arg(long)]
+    /// Volts from the middle of the screen up to the zero of the channel; at
+    /// the scale and probe the channel has after --scale and --probe
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) offset: Option<f32>,
 
     #[arg(long, group = "bandwidth-limit-status")]
