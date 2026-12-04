@@ -77,8 +77,19 @@ What the device does that is not obvious:
   off and it sends captures far faster. It stays so until told otherwise,
   also when the program is gone: whatever locks it has to unlock it.
 - A capture comes whole or not at all, and takes a quarter of a second plus
-  3072 sample periods: seconds to minutes at the slow time bases.
+  3072 sample periods: seconds to minutes at the slow time bases. Most of
+  the quarter of a second is the device pulsing the relays of its inputs
+  when it starts again. A patched firmware can be told to do that faster,
+  `set_restart_timing`, and keeps it so until told otherwise or turned off.
+- A patched firmware says that it is one, `read_firmware_patch`, and sends
+  a capture whole for one request. The stock one is not to be sent what
+  only the patch knows, apart from that question.
 - Reading a capture starts the scope again, in trigger mode Single too.
+- It keeps its position in a capture that is not read to the end. Asked
+  then for fewer bytes than that, or for none, the stock firmware writes
+  samples over its settings and saves them: the menus of the trigger and
+  the cursors go wrong until `Recall Default`. Only `reset_capture_state`
+  gets it out of a half read capture. No more than 6144 bytes either.
 - A capture does not say which channels it is of. After a channel is turned
   on or off, some of the next ones are still in the old layout.
 - While the scope is stopped, turning a channel on or off only takes effect

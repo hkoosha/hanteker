@@ -5,7 +5,7 @@ use std::{env, io};
 use anyhow::bail;
 use clap_complete::generate;
 use hanteker_lib::device::cfg::DeviceFunction;
-use hanteker_lib::models::hantek2d42::Hantek2D42;
+use hanteker_lib::models::hantek2d42::{CAPTURE_MAX, Hantek2D42};
 use log::{error, warn};
 
 use crate::cli::{AwgCli, CaptureCli, ChannelCli, Cli, DeviceCli, ScopeCli, ShellCli, cli_command};
@@ -129,6 +129,18 @@ pub(crate) fn handle_capture(
     if cli.capture_chunk < 64 {
         error!(
             "minimum length of chunks=64, asked for={}",
+            cli.capture_chunk
+        );
+        std::process::exit(1);
+    }
+
+    // The device has room for so many bytes of a capture and no more.
+    let most = CAPTURE_MAX / cli.channel.len();
+    if cli.capture_chunk > most {
+        error!(
+            "maximum length of chunks={} with {} channel(s), asked for={}",
+            most,
+            cli.channel.len(),
             cli.capture_chunk
         );
         std::process::exit(1);

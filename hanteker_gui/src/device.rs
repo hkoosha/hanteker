@@ -10,7 +10,8 @@ use eframe::egui;
 use hanteker_lib::device::cfg::DeviceFunction;
 use hanteker_lib::device::usb::HantekUsbError;
 use hanteker_lib::models::hantek2d42::{
-    AwgReadback, DmmReading, Hantek2D42, Hantek2D42Error, RawScopeSettings, model_name,
+    AwgReadback, DmmReading, FirmwarePatch, Hantek2D42, Hantek2D42Error, RawScopeSettings,
+    RestartTiming, model_name,
 };
 use log::{debug, warn};
 
@@ -19,6 +20,9 @@ use crate::settings::Action;
 const USB_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Pause between attempts while the device has nothing captured.
 const WAIT_DELAY: Duration = Duration::from_millis(30);
+/// The same for a device that was told to be quicker about its captures: it
+/// has the next one in less than that.
+const WAIT_DELAY_FAST: Duration = Duration::from_millis(4);
 /// Pause between multimeter readings; the meter itself updates a few times
 /// per second.
 const DMM_POLL: Duration = Duration::from_millis(200);
@@ -81,6 +85,49 @@ fn layout_is_wrong(data: &[u8], channels: usize) -> bool {
     }
 }
 
+/// How quick the device is to be about starting again after a capture, if
+/// its firmware lets that be chosen: see [`RestartTiming`]. The shorter
+/// timings are what was tried on one 2C72; nobody knows yet how short is
+/// too short for other devices.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CaptureRate {
+    /// As the stock firmware.
+    Stock,
+    #[default]
+    Fast,
+    Fastest,
+}
+
+impl CaptureRate {
+    pub const ALL: [Self; 3] = [Self::Stock, Self::Fast, Self::Fastest];
+
+    pub fn timing(self) -> RestartTiming {
+        let short = |ms| RestartTiming {
+            pulse_ms: ms,
+            settle_ms: ms,
+            skip_off: true,
+        };
+        match self {
+            Self::Stock => RestartTiming::STOCK,
+            Self::Fast => short(10),
+            Self::Fastest => short(5),
+        }
+    }
+
+    /// The name it is remembered by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stock => "stock",
+            Self::Fast => "fast",
+            Self::Fastest => "fastest",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|rate| rate.name() == name)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AcquireMode {
     Stop,
@@ -118,6 +165,9 @@ pub enum Command {
     Sync,
     /// Have the device find its settings by itself, as its Auto key does.
     AutoSet,
+    /// How quick the device is to be about its captures while they are read
+    /// from here. Nothing happens with a firmware that can not do it.
+    Rate(CaptureRate),
 }
 
 pub struct Capture {
@@ -132,6 +182,9 @@ pub enum Event {
     /// whether it has a generator if it tells.
     Connected(String, Option<RawScopeSettings>, Option<bool>),
     Disconnected,
+    /// What the firmware of the device can do beyond the stock one, sent
+    /// after `Connected`.
+    Firmware(Option<FirmwarePatch>),
     /// Settings read back after changing some: the device adjusts related
     /// ones on its own.
     Settings(RawScopeSettings),
@@ -247,6 +300,13 @@ struct Worker {
     was_running: bool,
     /// Whether the device has a generator, if it tells.
     has_generator: Option<bool>,
+    /// What the firmware of the device can do beyond the stock one.
+    patch: Option<FirmwarePatch>,
+    /// How quick the device is to be about its captures while they are read.
+    rate: CaptureRate,
+    /// Whether the device was told so, and has not been told to be as the
+    /// stock firmware again.
+    fast: bool,
     /// Keep reading the multimeter.
     dmm: bool,
     /// The last multimeter read failed: say so once, not five times a second.
@@ -323,6 +383,9 @@ impl Worker {
             locked: false,
             was_running: true,
             has_generator: None,
+            patch: None,
+            rate: CaptureRate::Stock,
+            fast: false,
             dmm: false,
             dmm_failing: false,
         }
@@ -394,6 +457,7 @@ impl Worker {
                 match self.connect() {
                     Ok((info, settings)) => {
                         self.emit(Event::Connected(info, settings, self.has_generator));
+                        self.emit(Event::Firmware(self.patch));
                         self.read_test_signal();
                     }
                     Err(message) => self.emit(Event::Error(message)),
@@ -422,6 +486,14 @@ impl Worker {
                 }
             }
             Command::Sync => self.readback_pending = self.device.is_some(),
+            Command::Rate(rate) => {
+                self.rate = rate;
+                if self.acquiring()
+                    && let Err(error) = self.set_restart_timing(rate.timing())
+                {
+                    self.fail(error);
+                }
+            }
             Command::AutoSet => {
                 // The device does not answer for a quarter of a minute.
                 if let Some(device) = self.device.as_mut()
@@ -472,12 +544,30 @@ impl Worker {
         }
         device.set_remote_control(true)?;
         self.locked = true;
+        self.set_restart_timing(self.rate.timing())
+    }
+
+    /// Tells the device how to pulse its relays when it starts again after a
+    /// capture, if its firmware can be told.
+    fn set_restart_timing(&mut self, timing: RestartTiming) -> Result<(), Hantek2D42Error> {
+        let Some(device) = self.device.as_mut() else {
+            return Ok(());
+        };
+        if !self.patch.is_some_and(|patch| patch.restart_timing) {
+            return Ok(());
+        }
+        let took = device.set_restart_timing(timing)?;
+        debug!("restart timing: {:?}", took);
+        self.fast = took != RestartTiming::STOCK;
         Ok(())
     }
 
     /// Leaves the scope the way it was before acquiring, running or stopped,
     /// or stopped in any case after a single capture, and unlocked.
     fn end_acquiring(&mut self) -> Result<(), Hantek2D42Error> {
+        // Other programs get the device as the stock firmware has it. Tried
+        // first, but what follows is not to be left undone if it fails.
+        let timing = self.set_restart_timing(RestartTiming::STOCK);
         let Some(device) = self.device.as_mut() else {
             return Ok(());
         };
@@ -489,7 +579,7 @@ impl Worker {
         };
         self.locked = false;
         device.set_remote_control(false)?;
-        restored
+        restored.and(timing)
     }
 
     fn connect(&mut self) -> Result<(String, Option<RawScopeSettings>), String> {
@@ -546,6 +636,22 @@ impl Worker {
                 None
             }
         };
+        self.patch = match device.read_firmware_patch() {
+            Ok(patch) => patch,
+            Err(error) => {
+                debug!("can not ask for the firmware patch: {}", describe(&error));
+                None
+            }
+        };
+        debug!("firmware patch: {:?}", self.patch);
+        self.fast = false;
+        // The device keeps the timing of its restart as long as it is on: a
+        // program that was killed while it captured has left its own.
+        if self.patch.is_some_and(|patch| patch.restart_timing)
+            && let Err(error) = device.set_restart_timing(RestartTiming::STOCK)
+        {
+            debug!("can not set the restart timing: {}", describe(&error));
+        }
         // All the models call themselves the same over USB: name the one
         // this is, if it tells.
         let info = match self.has_generator {
@@ -652,6 +758,8 @@ impl Worker {
             debug!("can not restore the scope: {}", describe(&error));
         }
         self.acquire.mode = AcquireMode::Stop;
+        self.patch = None;
+        self.fast = false;
         if let Some(mut device) = self.device.take() {
             // Give the device its keys and its screen back. Even if it was
             // not locked from here: an earlier program may have left it so.
@@ -719,7 +827,11 @@ impl Worker {
         match result {
             Ok(None) => {
                 self.emit(Event::Waiting);
-                thread::sleep(WAIT_DELAY);
+                thread::sleep(if self.fast {
+                    WAIT_DELAY_FAST
+                } else {
+                    WAIT_DELAY
+                });
             }
             Ok(Some(data))
                 if self.suspect_captures > 0
@@ -768,6 +880,18 @@ mod tests {
 
     fn interleave(ch1: &[u8], ch2: &[u8]) -> Vec<u8> {
         ch1.iter().zip(ch2).flat_map(|(a, b)| [*a, *b]).collect()
+    }
+
+    #[test]
+    fn capture_rates() {
+        for rate in CaptureRate::ALL {
+            assert_eq!(CaptureRate::from_name(rate.name()), Some(rate));
+            let timing = rate.timing();
+            // The device takes a 0 for the stock timing.
+            assert!(timing.pulse_ms > 0 && timing.settle_ms > 0);
+        }
+        assert_eq!(CaptureRate::Stock.timing(), RestartTiming::STOCK);
+        assert_eq!(CaptureRate::from_name("faster"), None);
     }
 
     #[test]

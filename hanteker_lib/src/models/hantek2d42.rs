@@ -23,6 +23,22 @@ const READ_ENDPOINT: u8 = 0x80 | 1;
 const CAPTURE_PACKET: usize = 64;
 /// Sent instead of data when there is nothing captured yet.
 const CAPTURE_NOT_READY: [u8; 12] = [0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff];
+/// The most bytes of a capture the device can be asked for: what its buffer
+/// for them holds. It fetches as many as are asked for and does not look
+/// whether they fit, and its settings are in the memory behind.
+pub const CAPTURE_MAX: usize = 6144;
+/// What is asked for to get the device to the end of a capture that was
+/// left half read: not less than any position such a read can be at, which
+/// is a multiple of the packet size below [`CAPTURE_MAX`], and no multiple
+/// itself, so that the last packet is a short one and tells that it is the
+/// last. Not 12 bytes short either, the length of [`CAPTURE_NOT_READY`].
+const RESYNC_TOTAL: usize = CAPTURE_MAX - CAPTURE_PACKET / 2;
+const _: () = {
+    let last_position = (CAPTURE_MAX - 1) / CAPTURE_PACKET * CAPTURE_PACKET;
+    let tail = RESYNC_TOTAL % CAPTURE_PACKET;
+    assert!(RESYNC_TOTAL <= CAPTURE_MAX && RESYNC_TOTAL >= last_position);
+    assert!(tail != 0 && tail != CAPTURE_NOT_READY.len());
+};
 const CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(20);
 const USB_RESET_DELAY: Duration = Duration::from_millis(500);
 /// How long to wait for the device to say something while resynchronising.
@@ -71,6 +87,87 @@ pub enum Hantek2D42Error {
 
     #[error("unexpected reply from device while {failed_action}")]
     UnexpectedReply { failed_action: &'static str },
+
+    #[error("the firmware of the device can not do this without the patch: {failed_action}")]
+    NeedsFirmwarePatch { failed_action: &'static str },
+}
+
+/// What a device can do beyond the stock firmware, with the patch of
+/// `firmware/` in this repository.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FirmwarePatch {
+    pub version: u8,
+    /// A capture comes whole for one request, not a packet for each.
+    pub capture_in_one: bool,
+    /// The read of the whole sample memory works.
+    pub memory_read: bool,
+    /// [`Hantek2D42::set_restart_timing`] works.
+    pub restart_timing: bool,
+    /// The device does not send the captures that are all 255 any more,
+    /// which the stock firmware does once in two hundred.
+    pub reread: bool,
+}
+
+impl FirmwarePatch {
+    fn from_reply(reply: &[u8]) -> Option<Self> {
+        match reply {
+            &[REPLY_MARKER, 6, 3, SCREEN_READ_PATCH, version, features] => Some(Self {
+                version,
+                capture_in_one: features & PATCH_CAPTURE_IN_ONE != 0,
+                memory_read: features & PATCH_MEMORY_READ != 0,
+                restart_timing: features & PATCH_RESTART_TIMING != 0,
+                reread: features & PATCH_REREAD != 0,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// How the device pulses the relays of its inputs when it starts the scope
+/// again, which it does after every capture that is read.
+///
+/// The stock firmware takes 100 ms for each channel, which keeps it at four
+/// or five captures in a second. Without the pulse the relay moves and the
+/// channel is as if AC coupled, but the pulse can be far shorter: down to
+/// 1 ms and 1 ms was seen to do on a 2C72.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RestartTiming {
+    /// How long the coil is driven, in ms. Not 0.
+    pub pulse_ms: u8,
+    /// How long the device waits after that, in ms. Not 0: without any
+    /// waiting the captures are wrong.
+    pub settle_ms: u8,
+    /// No pulse for a channel that is off.
+    pub skip_off: bool,
+}
+
+impl RestartTiming {
+    /// What the stock firmware does, and the patched one until it is told
+    /// otherwise.
+    pub const STOCK: Self = Self {
+        pulse_ms: 50,
+        settle_ms: 50,
+        skip_off: false,
+    };
+
+    fn from_reply(reply: &[u8]) -> Option<Self> {
+        match reply {
+            &[
+                REPLY_MARKER,
+                7,
+                3,
+                SCREEN_READ_RESTART,
+                pulse_ms,
+                settle_ms,
+                flags,
+            ] => Some(Self {
+                pulse_ms,
+                settle_ms,
+                skip_off: flags & RESTART_SKIP_OFF != 0,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Scope settings as reported by the device, in device units.
@@ -345,6 +442,11 @@ pub struct Hantek2D42 {
     /// Whether the device's position in the capture data is known to be at
     /// the start, see [`Hantek2D42::reset_capture_state`].
     capture_synced: bool,
+    /// What the firmware said of the patch when it was last asked: `None`
+    /// before that, `Some(None)` for the stock firmware. A firmware is only
+    /// written in DFU mode, as another USB device: it does not change under
+    /// an open one.
+    patch: Option<Option<FirmwarePatch>>,
 }
 
 impl Hantek2D42 {
@@ -353,6 +455,7 @@ impl Hantek2D42 {
             usb,
             config,
             capture_synced: false,
+            patch: None,
         }
     }
 
@@ -631,6 +734,121 @@ impl Hantek2D42 {
             });
         }
         Ok(reply[4] == 1)
+    }
+
+    /// Asks the device whether its firmware has the patch of this
+    /// repository, and what of it. `None` with the stock firmware.
+    ///
+    /// Once the device was asked, here or by [`Self::reset_capture_state`],
+    /// and has a patch that sends captures in one go, [`Self::try_capture`]
+    /// reads them so.
+    pub fn read_firmware_patch(&mut self) -> Result<Option<FirmwarePatch>, Hantek2D42Error> {
+        self.ask_firmware_patch()
+    }
+
+    /// Whether the device was found to send a capture whole for one request.
+    fn capture_in_one(&self) -> bool {
+        self.patch
+            .flatten()
+            .is_some_and(|patch| patch.capture_in_one)
+    }
+
+    fn ask_firmware_patch(&mut self) -> Result<Option<FirmwarePatch>, Hantek2D42Error> {
+        const FAILED_ACTION: &str = "asking for the firmware patch";
+
+        let cmd: RawCommand = Self::cmd(FUNC_SCREEN_READ)
+            .set_cmd(SCREEN_READ_PATCH)
+            .set_val0(0)
+            .into();
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action: FAILED_ACTION,
+            })?;
+
+        // The stock firmware sends whatever it sent last, as long as that
+        // was: nothing at all if it has not sent anything yet.
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let patch = match self.usb.read(READ_ENDPOINT, &mut reply) {
+            Ok(len) => FirmwarePatch::from_reply(&reply[..len]),
+            Err(HantekUsbError::ReadError {
+                error: rusb::Error::Timeout,
+            }) => None,
+            Err(error) => {
+                return Err(Hantek2D42Error::HantekUsbError {
+                    error,
+                    failed_action: FAILED_ACTION,
+                });
+            }
+        };
+        self.patch = Some(patch);
+        Ok(patch)
+    }
+
+    /// Reads how the device pulses its relays when it starts the scope
+    /// again. Only with a firmware patch that has
+    /// [`FirmwarePatch::restart_timing`]: with another firmware this fails
+    /// with [`Hantek2D42Error::NeedsFirmwarePatch`] and sends nothing of it.
+    pub fn read_restart_timing(&mut self) -> Result<RestartTiming, Hantek2D42Error> {
+        self.restart_timing(None, "reading the timing of the restart")
+    }
+
+    /// Sets how the device pulses its relays when it starts the scope again,
+    /// and returns what it took. Only with a firmware patch that has
+    /// [`FirmwarePatch::restart_timing`]: with another firmware this fails
+    /// with [`Hantek2D42Error::NeedsFirmwarePatch`] and sends nothing of it.
+    ///
+    /// The device keeps this until it is turned off, also when the program
+    /// is gone. It takes a pulse or a waiting of 0 for
+    /// [`RestartTiming::STOCK`].
+    pub fn set_restart_timing(
+        &mut self,
+        timing: RestartTiming,
+    ) -> Result<RestartTiming, Hantek2D42Error> {
+        self.restart_timing(Some(timing), "setting the timing of the restart")
+    }
+
+    fn restart_timing(
+        &mut self,
+        set: Option<RestartTiming>,
+        failed_action: &'static str,
+    ) -> Result<RestartTiming, Hantek2D42Error> {
+        // The stock firmware is not to be sent what only the patch knows.
+        let patch = match self.patch {
+            Some(patch) => patch,
+            None => self.ask_firmware_patch()?,
+        };
+        if !patch.is_some_and(|patch| patch.restart_timing) {
+            return Err(Hantek2D42Error::NeedsFirmwarePatch { failed_action });
+        }
+        let builder = Self::cmd(FUNC_SCREEN_READ).set_cmd(SCREEN_READ_RESTART);
+        let cmd: RawCommand = match set {
+            Some(timing) => builder.set_val_u8(
+                timing.pulse_ms,
+                timing.settle_ms,
+                if timing.skip_off { RESTART_SKIP_OFF } else { 0 },
+                RESTART_SET,
+            ),
+            None => builder.set_val0(0),
+        }
+        .into();
+        self.usb
+            .write(WRITE_ENDPOINT, &cmd)
+            .map_err(|error| Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action,
+            })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
+            Hantek2D42Error::HantekUsbError {
+                error,
+                failed_action,
+            }
+        })?;
+        RestartTiming::from_reply(&reply[..len])
+            .ok_or(Hantek2D42Error::UnexpectedReply { failed_action })
     }
 
     /// Reads the serial number of the device, like `CN19010072001598-70`.
@@ -989,14 +1207,17 @@ impl Hantek2D42 {
         }
     }
 
-    /// Reads `total` bytes of sample data, or `None` if the device has
-    /// nothing captured yet (for example while it waits for a trigger).
+    /// Reads `total` bytes of sample data, [`CAPTURE_MAX`] at most, or `None`
+    /// if the device has nothing captured yet (for example while it waits
+    /// for a trigger).
     ///
     /// The device hands out the data in packets of 64 bytes, one per request,
-    /// and keeps track of the position itself.
+    /// and keeps track of the position itself. With the firmware patch, once
+    /// [`Self::read_firmware_patch`] has found it, all of them come for one
+    /// request.
     pub fn try_capture(&mut self, total: usize) -> Result<Option<Vec<u8>>, Hantek2D42Error> {
         assert!(
-            (1..=u16::MAX as usize).contains(&total),
+            (1..=CAPTURE_MAX).contains(&total),
             "bad capture size: {}",
             total
         );
@@ -1009,11 +1230,50 @@ impl Hantek2D42 {
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_READ)
             .set_cmd(SCOPE_START_RECV)
             .set_val_u16((total / 2) as u16, (total - total / 2) as u16)
+            .set_last(if self.capture_in_one() {
+                SCOPE_CAPTURE_IN_ONE
+            } else {
+                0
+            })
             .into();
 
         // From here on, until all of the data is read, the device's position
         // is somewhere in the middle of it.
         self.capture_synced = false;
+
+        if self.capture_in_one() {
+            self.usb.write(WRITE_ENDPOINT, &cmd).map_err(|error| {
+                Hantek2D42Error::HantekUsbError {
+                    error,
+                    failed_action: "capture write command",
+                }
+            })?;
+            // The packets come one after the other and the last one, full
+            // or not, ends the read. Room for whole packets: the answer
+            // that there is no capture may be longer than what was asked
+            // for.
+            let mut buffer = vec![0u8; total.next_multiple_of(CAPTURE_PACKET)];
+            let len = self.usb.read(READ_ENDPOINT, &mut buffer).map_err(|error| {
+                Hantek2D42Error::HantekUsbError {
+                    error,
+                    failed_action: "capture read",
+                }
+            })?;
+            if buffer[..len] == CAPTURE_NOT_READY {
+                self.capture_synced = true;
+                return Ok(None);
+            }
+            // Less than was asked for: the device gave up on a host that
+            // did not read, or it is not the firmware it was taken for.
+            if len != total {
+                return Err(Hantek2D42Error::UnexpectedReply {
+                    failed_action: "capture read",
+                });
+            }
+            buffer.truncate(total);
+            self.capture_synced = true;
+            return Ok(Some(buffer));
+        }
 
         let mut buffer = Vec::with_capacity(total);
         let mut packet = [0u8; CAPTURE_PACKET];
@@ -1052,47 +1312,109 @@ impl Hantek2D42 {
     /// by this or by an earlier program.
     ///
     /// The device keeps its position in the capture data across requests, and
-    /// nothing reports it. A request for zero bytes always resets it, but
-    /// depending on the position the device may answer that with an oversized
-    /// packet, which fails the transfer and takes a USB reset to recover from.
+    /// nothing reports it. Only reading to the end puts it back to the start,
+    /// which is what this does: up to [`CAPTURE_MAX`] bytes, a packet for
+    /// each request, seconds with the screen of the device on. A patched
+    /// firmware is told to go to the start instead.
+    ///
+    /// The stock firmware is never to be asked for fewer bytes than its
+    /// position is at, as little as it is to be asked for none. It takes
+    /// the difference, which is negative then, for the number of bytes to
+    /// send, the low byte of it: up to 255 bytes go to its reply buffer of
+    /// 64, and over the settings of the generator, the cursors and the
+    /// trigger behind it, with the limits of each. The device saves those,
+    /// and its menus are wrong from then on, until its defaults are
+    /// recalled.
     pub fn reset_capture_state(&mut self) -> Result<(), Hantek2D42Error> {
-        let cmd: RawCommand = Self::cmd(FUNC_SCOPE_READ)
-            .set_cmd(SCOPE_START_RECV)
-            .set_val_u16(0, 0)
-            .into();
-
         // The second round checks that the device is fine after a USB reset.
-        let mut last_error = rusb::Error::Other;
-        for _ in 0..2 {
-            let result = self
-                .usb
-                .handle
-                .write_bulk(WRITE_ENDPOINT, &cmd, RESYNC_TIMEOUT)
-                .and_then(|_| self.drain());
-            match result {
+        let mut round = 0;
+        loop {
+            let error = match self.try_reset_capture_state() {
                 Ok(()) => {
                     self.capture_synced = true;
                     return Ok(());
                 }
-                Err(error) => {
-                    debug!("resetting usb device after: {}", error);
-                    last_error = error;
-                    self.usb
-                        .handle
-                        .reset()
-                        .map_err(|error| Hantek2D42Error::HantekUsbError {
-                            error: HantekUsbError::ReadError { error },
-                            failed_action: "usb reset",
-                        })?;
-                    std::thread::sleep(USB_RESET_DELAY);
-                    let _ = self.drain();
-                }
+                Err(error) => error,
+            };
+            round += 1;
+            if round == 2 {
+                return Err(error);
             }
+            debug!("resetting usb device after: {}", error);
+            self.usb
+                .handle
+                .reset()
+                .map_err(|error| Hantek2D42Error::HantekUsbError {
+                    error: HantekUsbError::ReadError { error },
+                    failed_action: "usb reset",
+                })?;
+            std::thread::sleep(USB_RESET_DELAY);
+        }
+    }
+
+    fn try_reset_capture_state(&mut self) -> Result<(), Hantek2D42Error> {
+        const FAILED_ACTION: &str = "capture reset";
+        let usb_error = |error| Hantek2D42Error::HantekUsbError {
+            error,
+            failed_action: FAILED_ACTION,
+        };
+
+        // Whatever an earlier program asked for and did not read.
+        self.drain()
+            .map_err(|error| usb_error(HantekUsbError::ReadError { error }))?;
+
+        // Asked every time, not taken from what is known: the stock firmware
+        // writes samples over its settings and saves them when asked for no
+        // bytes in the middle of a capture, which is what the patch is sent.
+        let in_one = self
+            .ask_firmware_patch()?
+            .is_some_and(|patch| patch.capture_in_one);
+        let mut packet = [0u8; CAPTURE_PACKET];
+
+        if in_one {
+            // The patch puts the position to the start for every request of
+            // its own kind, and answers one for no bytes with an empty
+            // packet.
+            let cmd: RawCommand = Self::cmd(FUNC_SCOPE_READ)
+                .set_cmd(SCOPE_START_RECV)
+                .set_val_u16(0, 0)
+                .set_last(SCOPE_CAPTURE_IN_ONE)
+                .into();
+            self.usb.write(WRITE_ENDPOINT, &cmd).map_err(usb_error)?;
+            return match self
+                .usb
+                .read(READ_ENDPOINT, &mut packet)
+                .map_err(usb_error)?
+            {
+                0 => Ok(()),
+                _ => Err(Hantek2D42Error::UnexpectedReply {
+                    failed_action: FAILED_ACTION,
+                }),
+            };
         }
 
-        Err(Hantek2D42Error::HantekUsbError {
-            error: HantekUsbError::ReadError { error: last_error },
-            failed_action: "capture reset",
+        let cmd: RawCommand = Self::cmd(FUNC_SCOPE_READ)
+            .set_cmd(SCOPE_START_RECV)
+            .set_val_u16(
+                (RESYNC_TOTAL / 2) as u16,
+                (RESYNC_TOTAL - RESYNC_TOTAL / 2) as u16,
+            )
+            .into();
+        // Full packets up to the last one, which is short and after which
+        // the device is at the start again. So it is after telling that it
+        // has no capture, which it only does at the start.
+        for _ in 0..=RESYNC_TOTAL / CAPTURE_PACKET {
+            self.usb.write(WRITE_ENDPOINT, &cmd).map_err(usb_error)?;
+            let len = self
+                .usb
+                .read(READ_ENDPOINT, &mut packet)
+                .map_err(usb_error)?;
+            if len < CAPTURE_PACKET {
+                return Ok(());
+            }
+        }
+        Err(Hantek2D42Error::UnexpectedReply {
+            failed_action: FAILED_ACTION,
         })
     }
 
@@ -1807,6 +2129,38 @@ pub fn model_name(has_generator: bool, serial: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_replies() {
+        assert_eq!(
+            FirmwarePatch::from_reply(&[0x55, 6, 3, 0x50, 1, 0x05]),
+            Some(FirmwarePatch {
+                version: 1,
+                capture_in_one: true,
+                memory_read: false,
+                restart_timing: true,
+                reread: false,
+            })
+        );
+        // What a stock firmware may send: an earlier reply once more.
+        assert_eq!(FirmwarePatch::from_reply(&[0x55, 5, 3, 3, 0]), None);
+        assert_eq!(FirmwarePatch::from_reply(&[]), None);
+        assert_eq!(FirmwarePatch::from_reply(&[0; CAPTURE_PACKET]), None);
+
+        assert_eq!(
+            RestartTiming::from_reply(&[0x55, 7, 3, 0x51, 50, 50, 0]),
+            Some(RestartTiming::STOCK)
+        );
+        assert_eq!(
+            RestartTiming::from_reply(&[0x55, 7, 3, 0x51, 5, 10, 1]),
+            Some(RestartTiming {
+                pulse_ms: 5,
+                settle_ms: 10,
+                skip_off: true,
+            })
+        );
+        assert_eq!(RestartTiming::from_reply(&[0x55, 6, 3, 0x50, 1, 7]), None);
+    }
 
     #[test]
     fn model_names() {
