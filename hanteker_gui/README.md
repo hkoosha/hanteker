@@ -100,6 +100,22 @@ are not called often. Traces that fade count for less as they do.
 
 ![The PDM stream of the first picture with Graded: the edges of the short pulses warm, the rare low level in the middle violet](screenshots/graded.png)
 
+The device does not filter before it samples, and for a slow time base it
+takes every so-manieth sample and leaves the others out. What a signal has
+above half of the sample rate is in the capture all the same, as something
+slower: a stream of bits far faster than the samples is a band from its low
+level to its high one, and its spectrum is flat and looks like a signal.
+
+The header of the screen tells the sample rate. Wherever half of it is
+below what the input lets through, 70 MHz, 40 MHz on a 2x42, or 20 MHz with
+`Bandwidth Limit`, a signal can be aliased: with 70 MHz that is so from
+1 µs per division on, with the limit from 5 µs. That alone is not worth a
+warning. The header says `Aliasing likely` instead of the rate if the
+samples of the capture have little to do with each other, which a signal at
+or above half of the sample rate makes them. Pointing at either tells the
+numbers.
+A faster time base helps, or a low-pass filter before the probe.
+
 Below the screen are measurements taken from the captured samples: voltages,
 and frequency, period and duty cycle if the screen holds a whole period.
 

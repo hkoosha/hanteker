@@ -2112,6 +2112,22 @@ pub fn model_name(has_generator: bool, serial: Option<&str>) -> String {
     format!("2{letter}{digits}")
 }
 
+/// Up to what frequency the inputs of a channel let a signal through with
+/// the bandwidth limit on, in Hz, whatever the model.
+pub const BANDWIDTH_LIMITED_HZ: f64 = 20e6;
+
+/// Up to what frequency the inputs of a model let a signal through, in Hz:
+/// the model as [`model_name`] names it. That of the wider one if the name
+/// does not tell.
+///
+/// The device does not filter beyond that. For a slower time base it takes
+/// every so-manieth sample and leaves the others out, it does not take
+/// their mean: whatever the signal has above half of the sample rate is in
+/// the capture, as something of a lower frequency.
+pub fn model_bandwidth_hz(model: &str) -> f64 {
+    if model.ends_with("42") { 40e6 } else { 70e6 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2154,6 +2170,9 @@ mod tests {
         assert_eq!(model_name(false, Some("CN19010072001598-70")), "2C72");
         assert_eq!(model_name(false, Some("CN19010040001598-40")), "2C42");
         assert_eq!(model_name(true, Some("CN19010072001598")), "2Dx2");
+        assert_eq!(model_bandwidth_hz("2C42"), 40e6);
+        assert_eq!(model_bandwidth_hz("2D72"), 70e6);
+        assert_eq!(model_bandwidth_hz("2Dx2"), 70e6);
         assert_eq!(model_name(false, Some("CN1901-7")), "2Cx2");
         assert_eq!(model_name(false, None), "2Cx2");
     }
