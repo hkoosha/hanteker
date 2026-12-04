@@ -199,6 +199,14 @@ pub fn spectrum(samples: &[f32], rate: f64) -> Option<Spectrum> {
                     angle -= count;
                 }
             }
+            // At half the rate, when the count is even, there is no mirror
+            // of the frequency to make up for, and what the samples hold of
+            // it, every second one up and down, is as high as its RMS value.
+            let scale = if 2 * bin == count {
+                1.0 / (0.5 * count as f64)
+            } else {
+                scale
+            };
             let rms = (re * re + im * im).sqrt() * scale;
             (20.0 * rms.log10()).max(FLOOR_DB as f64) as f32
         })
@@ -368,6 +376,19 @@ mod tests {
         // Nothing of the 1 V, and little far off the sine.
         assert!(spectrum.db[0] < -60.0);
         assert!(spectrum.db[300] < -60.0);
+    }
+
+    #[test]
+    fn spectrum_at_half_the_rate() {
+        // Up and down by 1 V from one sample to the next: 1 V RMS.
+        let samples: Vec<f32> = (0..1200)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let spectrum = spectrum(&samples, 1000.0).unwrap();
+        assert!(spectrum.db[600].abs() < 0.01, "{}", spectrum.db[600]);
+        // An odd count has no frequency at half the rate.
+        let odd = super::spectrum(&samples[1..], 1000.0).unwrap();
+        assert_eq!(odd.db.len(), 600);
     }
 
     #[test]

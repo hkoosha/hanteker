@@ -118,6 +118,9 @@ A faster time base helps, or a low-pass filter before the probe.
 
 Below the screen are measurements taken from the captured samples: voltages,
 and frequency, period and duty cycle if the screen holds a whole period.
+They change three times a second, to be read: each is the mean of the
+captures shown since the last change. A change of the settings shows the
+new values at once.
 
 `Time cursors` and `Voltage cursors` put two cursors each on the screen, to
 drag where needed. Times are read from the trigger point, voltages in the
@@ -127,7 +130,8 @@ scale of each channel.
 time. `XY` is channel 2 over channel 1. `Spectrum` is the levels of the
 frequencies in the capture of one trace, up to half the sample rate, in dB
 of one volt RMS: it is made of all 1200 samples of the capture with a Hann
-window, and the highest peak is marked and told below. `Average` shows the
+window, and the highest peak is marked and told below, the latter as the
+measurements are: three times a second, as a mean. `Average` shows the
 mean of the spectra of the last 4, 16 or 64 captures in place of that of
 the last one: noise evens out, and so do the harmonics that are in one
 capture and not in the next, as those a square wave gets when its edges
