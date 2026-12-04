@@ -127,10 +127,14 @@ impl State {
         let Some(path) = Self::path() else {
             return;
         };
+        // Written next to it and put in its place, so that a program ended
+        // in the middle of it leaves the last one whole.
+        let new = path.with_extension("conf.new");
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, self.to_text()));
+            .and_then(|()| std::fs::write(&new, self.to_text()))
+            .and_then(|()| std::fs::rename(&new, &path));
         if let Err(error) = written {
             log::debug!("can not write {}: {}", path.display(), error);
         }
