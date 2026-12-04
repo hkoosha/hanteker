@@ -333,8 +333,7 @@ impl AwgSettings {
         let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
 
         self.waveform = read.waveform;
-        // Above 16 MHz the frequency goes over the wire in steps of 2 Hz.
-        if self.frequency_hz.abs_diff(read.frequency_hz) > 1 {
+        if self.frequency_hz != read.frequency_hz {
             self.frequency_hz = read.frequency_hz;
         }
         if (self.amplitude_v - read.amplitude_v).abs() > 0.0015 {
@@ -361,8 +360,7 @@ impl AwgSettings {
     /// keys. It checks nothing of what it is sent.
     pub fn limit(&mut self) {
         let max = self.waveform.max_frequency();
-        // The library sends the frequency as a float.
-        self.frequency_hz = (self.frequency_hz.clamp(1, max) as f32) as u32;
+        self.frequency_hz = self.frequency_hz.clamp(1, max);
         self.amplitude_v = millivolts(self.amplitude_v.clamp(0.0, AWG_MAX_LEVEL));
         let room = AWG_MAX_LEVEL - self.amplitude_v;
         self.offset_v = millivolts(self.offset_v.clamp(-room, room));
@@ -392,7 +390,7 @@ impl AwgSettings {
             actions.push(Box::new(move |d| d.set_awg_type(waveform)));
         }
         if changed(|s| s.frequency_hz as f64) {
-            let frequency = self.frequency_hz as f32;
+            let frequency = self.frequency_hz;
             actions.push(Box::new(move |d| d.set_awg_frequency(frequency)));
         }
         if changed(|s| s.amplitude_v as f64) {
