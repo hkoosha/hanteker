@@ -10,8 +10,8 @@ use std::fmt::Display;
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::{
-    AWG_MAX_LEVEL, AwgReadback, Hantek2D42, Hantek2D42Error, RawScopeSettings,
+use hanteker_lib::models::hantek2xx2::{
+    AWG_MAX_LEVEL, AwgReadback, Hantek2xx2, Hantek2xx2Error, RawScopeSettings,
 };
 
 pub const NUM_CHANNELS: usize = 2;
@@ -31,7 +31,7 @@ const FASTEST_SAMPLED_SECS: f64 = 500e-9;
 /// Device units per division, for offsets and trigger level.
 pub const UNITS_PER_DIV: f32 = 25.0;
 
-pub type Action = Box<dyn FnOnce(&mut Hantek2D42) -> Result<(), Hantek2D42Error> + Send>;
+pub type Action = Box<dyn FnOnce(&mut Hantek2xx2) -> Result<(), Hantek2xx2Error> + Send>;
 
 #[derive(Clone, PartialEq)]
 pub struct ChannelSettings {
@@ -562,7 +562,7 @@ pub fn format_volts(volts: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hanteker_lib::models::hantek2d42::RawChannelSettings;
+    use hanteker_lib::models::hantek2xx2::RawChannelSettings;
 
     fn readback(settings: &AwgSettings) -> AwgReadback {
         AwgReadback {

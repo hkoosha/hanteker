@@ -24,9 +24,9 @@ A cargo workspace of three crates, edition 2024, all of the same version.
   `Coupling`, `TriggerMode`, `DmmMode`, ...). The library keeps no copy of
   what the device is set to: it reads it back. With the `cli` feature the
   enums are clap value enums.
-- `models/hantek2d42_codes.rs`: the numbers of the protocol, with what is
+- `models/hantek2xx2_codes.rs`: the numbers of the protocol, with what is
   known about each. Read its comments before sending anything new.
-- `models/hantek2d42.rs`: `Hantek2D42`, one method for each thing the device
+- `models/hantek2xx2.rs`: `Hantek2xx2`, one method for each thing the device
   can be told or asked: settings, `capture`/`try_capture`,
   `read_scope_settings`, `read_dmm`, `read_awg_settings`,
   `set_remote_control`, `auto_set`.
@@ -132,7 +132,7 @@ one: say so when a change was not tried on hardware.
 - Leave it as it was found: unlocked, its settings as they were. Read the
   settings first and put them back after trying something.
 - Do not send commands whose meaning is not known to see what they do. The
-  ones in `hantek2d42_codes.rs` are known; anything else is to be understood
+  ones in `hantek2xx2_codes.rs` are known; anything else is to be understood
   first, from the firmware or from captures of the vendor's program.
 - The GUI can be looked at without a device and without a display, under
   `xvfb-run`.

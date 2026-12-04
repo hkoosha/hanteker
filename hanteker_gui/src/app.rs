@@ -7,7 +7,7 @@ use eframe::egui::{self, Color32, RichText};
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::{
+use hanteker_lib::models::hantek2xx2::{
     AWG_MAX_LEVEL, BANDWIDTH_LIMITED_HZ, DmmReading, FirmwarePatch, model_bandwidth_hz,
 };
 
