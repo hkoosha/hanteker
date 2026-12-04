@@ -12,7 +12,9 @@ use hanteker_lib::models::hantek2d42::{
 };
 
 use crate::analysis::{self, Math, MathOp, Spectrum, SpectrumAverage, Volts};
-use crate::device::{Acquire, AcquireMode, CaptureRate, Command, DeviceHandle, Event, TestSignal};
+use crate::device::{
+    Acquire, AcquireMode, Applied, CaptureRate, Command, DeviceHandle, Event, TestSignal,
+};
 use crate::export::{self, Saved};
 use crate::measure;
 use crate::retain::{self, Retain, Retained};
@@ -22,7 +24,6 @@ use crate::screen::{
 use crate::settings::{
     Action, AwgSettings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, Settings, V_DIVS, capture_secs,
     format_scale, format_volts, format_wait, pretty_unit, probe_factor, samples_per_div,
-    scale_volts,
 };
 use crate::state::State;
 
@@ -224,6 +225,12 @@ pub struct HantekerApp {
     spectrum_single: Option<((u64, SpectrumOf, u64), Spectrum)>,
     /// How many captures have come.
     captures: u64,
+    /// The last change of a time base, a scale or a probe, as the count of
+    /// changes sent with it: a capture asked for before is in other units
+    /// than the settings shown, to be neither drawn nor measured.
+    rescaled_at: Applied,
+    /// The changes the device had carried out before the capture shown.
+    traces_applied: Applied,
 
     dmm_mode: DmmMode,
     /// The mode was chosen here and the device has not been told yet.
@@ -320,6 +327,8 @@ impl HantekerApp {
             spectrum_average: SpectrumAverage::default(),
             spectrum_averaged: None,
             spectrum_single: None,
+            rescaled_at: 0,
+            traces_applied: 0,
             captures: 0,
             error: None,
             notice: None,
@@ -467,6 +476,10 @@ impl HantekerApp {
                     }
                 }
                 Event::Capture(capture) => {
+                    if capture.applied < self.rescaled_at {
+                        continue;
+                    }
+                    self.traces_applied = capture.applied;
                     self.traces =
                         screen::decode(&capture, samples_per_div(&self.settings.time_scale));
                     self.captures += 1;
@@ -543,7 +556,19 @@ impl HantekerApp {
 
         let actions = self.settings.diff(self.applied.as_ref());
         if !actions.is_empty() {
+            let rescales =
+                self.applied.as_ref().is_some_and(|applied| {
+                    applied.time_scale != self.settings.time_scale
+                        || applied.channels.iter().zip(&self.settings.channels).any(
+                            |(applied, now)| {
+                                applied.scale != now.scale || applied.probe != now.probe
+                            },
+                        )
+                });
             self.device.send(Command::Apply(actions));
+            if rescales {
+                self.rescaled_at = self.device.applies();
+            }
         }
         if self.applied.as_ref() != Some(&self.settings) {
             self.applied = Some(self.settings.clone());
@@ -765,7 +790,16 @@ impl HantekerApp {
     }
 
     fn can_export(&self) -> bool {
-        self.settings.function == DeviceFunction::Scope && !self.traces.is_empty() && !self.saving
+        self.settings.function == DeviceFunction::Scope
+            && !self.traces.is_empty()
+            && !self.traces_stale()
+            && !self.saving
+    }
+
+    /// Whether the capture shown was taken at another time base, scale or
+    /// probe than the settings are now.
+    fn traces_stale(&self) -> bool {
+        self.traces_applied < self.rescaled_at
     }
 
     fn toggle_run(&mut self) {
@@ -1005,7 +1039,7 @@ impl HantekerApp {
         let known = self.test_signal_applied.is_some();
         let max = AwgType::Square.max_frequency();
         let signal = &mut self.test_signal;
-        section(ui, "Test signal", None, true, |ui| {
+        section(ui, "Test signal", None, |ui| {
             ui.add_enabled_ui(known, |ui| {
                 grid(ui, "test_signal", |ui| {
                     ui.label("Frequency");
@@ -1027,62 +1061,53 @@ impl HantekerApp {
         let channel = &mut self.settings.channels[idx];
         // The scale is told with the probe in it, as on the device.
         let probe = channel.probe.clone();
-        section(
-            ui,
-            &format!("Channel {}", idx + 1),
-            Some(color),
-            true,
-            |ui| {
-                ui.checkbox(&mut channel.enabled, "Enabled");
-                ui.add_enabled_ui(channel.enabled, |ui| {
-                    grid(ui, ("channel", idx), |ui| {
-                        ui.label("Scale");
-                        stepper(
-                            ui,
-                            ("scale", idx),
-                            &mut channel.scale,
-                            Scale::my_iter(),
-                            |v| format!("{}/div", format_scale(v, &probe)),
-                        );
-                        ui.end_row();
+        section(ui, &format!("Channel {}", idx + 1), Some(color), |ui| {
+            ui.checkbox(&mut channel.enabled, "Enabled");
+            ui.add_enabled_ui(channel.enabled, |ui| {
+                grid(ui, ("channel", idx), |ui| {
+                    ui.label("Scale");
+                    stepper(
+                        ui,
+                        ("scale", idx),
+                        &mut channel.scale,
+                        Scale::my_iter(),
+                        |v| format!("{}/div", format_scale(v, &probe)),
+                    );
+                    ui.end_row();
 
-                        ui.label("Position");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut channel.offset_div,
-                                -V_DIVS / 2.0..=V_DIVS / 2.0,
-                            )
+                    ui.label("Position");
+                    ui.add(
+                        egui::Slider::new(&mut channel.offset_div, -V_DIVS / 2.0..=V_DIVS / 2.0)
                             .step_by(0.04)
                             .fixed_decimals(2)
                             .suffix(" div"),
-                        );
-                        ui.end_row();
+                    );
+                    ui.end_row();
 
-                        ui.label("Coupling");
-                        ui.horizontal(|ui| {
-                            for option in Coupling::my_iter() {
-                                let text = option.to_string();
-                                ui.selectable_value(&mut channel.coupling, option, text);
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Probe");
-                        ui.horizontal(|ui| {
-                            for option in Probe::my_iter() {
-                                let text = option.to_string().to_lowercase();
-                                ui.selectable_value(&mut channel.probe, option, text);
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Bandwidth");
-                        ui.checkbox(&mut channel.bw_limit, "Limit");
-                        ui.end_row();
+                    ui.label("Coupling");
+                    ui.horizontal(|ui| {
+                        for option in Coupling::my_iter() {
+                            let text = option.to_string();
+                            ui.selectable_value(&mut channel.coupling, option, text);
+                        }
                     });
+                    ui.end_row();
+
+                    ui.label("Probe");
+                    ui.horizontal(|ui| {
+                        for option in Probe::my_iter() {
+                            let text = option.to_string().to_lowercase();
+                            ui.selectable_value(&mut channel.probe, option, text);
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Bandwidth");
+                    ui.checkbox(&mut channel.bw_limit, "Limit");
+                    ui.end_row();
                 });
-            },
-        );
+            });
+        });
     }
 
     fn horizontal_controls(&mut self, ui: &mut egui::Ui) {
@@ -1090,7 +1115,7 @@ impl HantekerApp {
         let can_set_rate = self.connected() && self.patch.is_some_and(|patch| patch.restart_timing);
         let capture_rate = &mut self.capture_rate;
         let settings = &mut self.settings;
-        section(ui, "Horizontal", None, true, |ui| {
+        section(ui, "Horizontal", None, |ui| {
             grid(ui, "horizontal", |ui| {
                 ui.label("Time base");
                 stepper(
@@ -1131,7 +1156,7 @@ impl HantekerApp {
 
     fn trigger_controls(&mut self, ui: &mut egui::Ui) {
         let settings = &mut self.settings;
-        section(ui, "Trigger", None, true, |ui| {
+        section(ui, "Trigger", None, |ui| {
             grid(ui, "trigger", |ui| {
                 ui.label("Source");
                 ui.horizontal(|ui| {
@@ -1181,7 +1206,7 @@ impl HantekerApp {
         let known = !connected || self.awg_applied.is_some();
         let mut output = None;
 
-        section(ui, "Output", None, true, |ui| {
+        section(ui, "Output", None, |ui| {
             ui.add_enabled_ui(connected, |ui| {
                 ui.horizontal(|ui| {
                     for (on, label) in [(true, "On"), (false, "Off")] {
@@ -1205,7 +1230,7 @@ impl HantekerApp {
         });
 
         let awg = &mut self.awg;
-        section(ui, "Waveform", None, true, |ui| {
+        section(ui, "Waveform", None, |ui| {
             ui.add_enabled_ui(known, |ui| {
                 grid(ui, "awg", |ui| {
                     ui.label("Shape");
@@ -1710,7 +1735,7 @@ impl HantekerApp {
         let settings = &self.settings.channels[channel - 1];
         Volts {
             offset_div: settings.offset_div,
-            per_div: scale_volts(&settings.scale) * probe_factor(&settings.probe),
+            per_div: settings.scale.raw_value() * probe_factor(&settings.probe),
         }
     }
 
@@ -2120,7 +2145,7 @@ impl HantekerApp {
                     if !channel.enabled {
                         continue;
                     }
-                    let volts_per_div = scale_volts(&channel.scale) * probe_factor(&channel.probe);
+                    let volts_per_div = channel.scale.raw_value() * probe_factor(&channel.probe);
                     let volts = |div: f32| (div - channel.offset_div) * volts_per_div;
                     ui.colored_label(
                         CHANNEL_COLORS[idx],
@@ -2218,7 +2243,11 @@ impl HantekerApp {
     /// at settings that are, to what is shown.
     fn measure(&mut self, ctx: &egui::Context, math: Option<&Math>) {
         let of = (self.captures, self.settings.clone(), self.math);
-        if self.readout_of.as_ref() != Some(&of) {
+        if self.traces_stale() {
+            // Not in the units shown, until the next capture.
+            self.readout.clear();
+            self.readout_of = None;
+        } else if self.readout_of.as_ref() != Some(&of) {
             if self
                 .readout_of
                 .as_ref()
@@ -2226,56 +2255,18 @@ impl HantekerApp {
             {
                 self.readout.clear();
             }
-            self.readout.add(self.measurements(math));
+            self.readout.add(measure::rows(
+                &self.traces,
+                |channel| self.volts_of(channel),
+                self.settings.time_scale.secs_per_div(),
+                math,
+            ));
             self.readout_of = Some(of);
         }
         // Drawn again when it is due, whether captures come or not.
         if let Some(due) = self.readout.update(Instant::now()) {
             ctx.request_repaint_after(due);
         }
-    }
-
-    /// Simple measurements of what is on screen: a row for each trace, in
-    /// volts and seconds, `MEASURE_*` being where each is in it.
-    fn measurements(&self, math: Option<&Math>) -> Vec<measure::Row> {
-        // Of a trace with zero at `zero` divisions and `per_div` to the
-        // division.
-        let min_max_mean = |trace: &Trace, zero: f32, per_div: f32| {
-            let (min, max, mean) = trace.min_max_mean()?;
-            let level = |div: f32| Some(((div - zero) * per_div) as f64);
-            Some(vec![
-                Some(((max - min) * per_div) as f64),
-                level(mean),
-                level(min),
-                level(max),
-            ])
-        };
-        let mut rows = Vec::new();
-        if let Some(math) = math
-            && let Some(values) = min_max_mean(&math.trace, 0.0, math.per_div)
-        {
-            rows.push((MATH_CHANNEL, values));
-        }
-        for trace in &self.traces {
-            let secs_per_sample = self.settings.time_scale.secs_per_div() / trace.per_div as f64;
-            let channel = &self.settings.channels[trace.channel - 1];
-            let volts_per_div = scale_volts(&channel.scale) * probe_factor(&channel.probe);
-            let volts = |div: f32| (div - channel.offset_div) * volts_per_div;
-            let Some(mut values) = min_max_mean(trace, channel.offset_div, volts_per_div) else {
-                continue;
-            };
-            let cycles = measure::cycles(&trace.divs);
-            let rms = measure::rms(&trace.divs, cycles.as_ref(), volts);
-            values.extend([
-                rms.map(f64::from),
-                cycles
-                    .as_ref()
-                    .map(|cycles| cycles.period as f64 * secs_per_sample),
-                cycles.as_ref().map(|cycles| cycles.duty as f64),
-            ]);
-            rows.push((trace.channel, values));
-        }
-        rows
     }
 
     /// The measurements as `measure` has them shown.
@@ -2301,13 +2292,13 @@ impl HantekerApp {
                 } else {
                     WIDEST_MATH
                 };
-                measurement(ui, "Peak to peak", &value(MEASURE_PP), widest);
+                measurement(ui, "Peak to peak", &value(measure::PP), widest);
                 ui.separator();
-                measurement(ui, "Mean", &value(MEASURE_MEAN), widest);
+                measurement(ui, "Mean", &value(measure::MEAN), widest);
                 ui.separator();
-                measurement(ui, "Min", &value(MEASURE_MIN), widest);
+                measurement(ui, "Min", &value(measure::MIN), widest);
                 ui.separator();
-                measurement(ui, "Max", &value(MEASURE_MAX), widest);
+                measurement(ui, "Max", &value(measure::MAX), widest);
             });
         }
         for trace in &self.traces {
@@ -2320,17 +2311,17 @@ impl HantekerApp {
                     CHANNEL_COLORS[trace.channel - 1],
                     RichText::new(format!("CH{}", trace.channel)).strong(),
                 );
-                measurement(ui, "Vpp", &volts(MEASURE_PP), WIDEST_VOLTS_POSITIVE);
+                measurement(ui, "Vpp", &volts(measure::PP), WIDEST_VOLTS_POSITIVE);
                 ui.separator();
-                measurement(ui, "Mean", &volts(MEASURE_MEAN), WIDEST_VOLTS);
+                measurement(ui, "Mean", &volts(measure::MEAN), WIDEST_VOLTS);
                 ui.separator();
-                measurement(ui, "Min", &volts(MEASURE_MIN), WIDEST_VOLTS);
+                measurement(ui, "Min", &volts(measure::MIN), WIDEST_VOLTS);
                 ui.separator();
-                measurement(ui, "Max", &volts(MEASURE_MAX), WIDEST_VOLTS);
+                measurement(ui, "Max", &volts(measure::MAX), WIDEST_VOLTS);
                 ui.separator();
-                measurement(ui, "RMS", &volts(MEASURE_RMS), WIDEST_VOLTS_POSITIVE);
+                measurement(ui, "RMS", &volts(measure::RMS), WIDEST_VOLTS_POSITIVE);
 
-                let period = values[MEASURE_PERIOD];
+                let period = values[measure::PERIOD];
                 let no_period = |response: egui::Response| {
                     if period.is_none() {
                         response.on_hover_text(
@@ -2347,8 +2338,17 @@ impl HantekerApp {
                 let time = period.map(|period| format_si(period, "s"));
                 no_period(measurement(ui, "Period", &or_none(time), "888.888 ms"));
                 ui.separator();
-                let duty = values[MEASURE_DUTY].map(|duty| format!("{:.1} %", duty * 100.0));
+                let duty = values[measure::DUTY].map(|duty| format!("{:.1} %", duty * 100.0));
                 no_period(measurement(ui, "Duty", &or_none(duty), "100.0 %"));
+                // Last, not to move the others when it comes and goes.
+                if trace.clipped {
+                    ui.separator();
+                    ui.colored_label(WARN_COLOR, "Clipped").on_hover_text(
+                        "The signal goes beyond what the device captures at this scale and \
+                         position: Vpp, Min, Max, Mean and RMS may be off. A larger scale \
+                         shows all of it.",
+                    );
+                }
             });
         }
     }
@@ -2476,15 +2476,6 @@ fn spectrum_captures_label(captures: usize) -> String {
 const WIDEST_VOLTS: &str = "-888 mV";
 const WIDEST_VOLTS_POSITIVE: &str = "888 mV";
 const WIDEST_MATH: &str = "-88.8888 V²";
-/// Where each measurement is in a row of `HantekerApp::measurements`. The
-/// math trace has the first four.
-const MEASURE_PP: usize = 0;
-const MEASURE_MEAN: usize = 1;
-const MEASURE_MIN: usize = 2;
-const MEASURE_MAX: usize = 3;
-const MEASURE_RMS: usize = 4;
-const MEASURE_PERIOD: usize = 5;
-const MEASURE_DUTY: usize = 6;
 /// In place of a measurement there is none of.
 const NO_VALUE: &str = "—";
 
@@ -2597,7 +2588,6 @@ fn section(
     ui: &mut egui::Ui,
     title: &str,
     color: Option<Color32>,
-    open: bool,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
     let mut text = RichText::new(title).strong();
@@ -2606,7 +2596,7 @@ fn section(
     }
     egui::CollapsingHeader::new(text)
         .id_salt(title)
-        .default_open(open)
+        .default_open(true)
         .show(ui, contents);
 }
 

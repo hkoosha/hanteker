@@ -215,6 +215,8 @@ pub struct Capture {
     pub channels: Vec<usize>,
     /// Raw bytes, as returned by the device.
     pub data: Vec<u8>,
+    /// The changes carried out before it was asked for.
+    pub applied: Applied,
 }
 
 /// How many [`Command::Apply`] the worker had carried out when it read
@@ -342,6 +344,11 @@ impl DeviceHandle {
             let _ = tx.send(Command::Quit);
             wait_done(&done);
         }
+    }
+
+    /// How many [`Command::Apply`] were sent so far.
+    pub fn applies(&self) -> Applied {
+        self.applies.get()
     }
 
     /// Whether what was read back after `applied` changes is as new as what
@@ -971,6 +978,7 @@ impl Worker {
                 let capture = Event::Capture(Capture {
                     channels: self.acquire.channels.clone(),
                     data,
+                    applied: self.applied,
                 });
                 // The one capture that was asked for is not to be lost.
                 if self.acquire.mode == AcquireMode::Single {

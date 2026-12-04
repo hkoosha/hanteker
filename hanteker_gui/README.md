@@ -121,7 +121,11 @@ Below the screen are measurements taken from the captured samples: voltages,
 and frequency, period and duty cycle if the screen holds a whole period.
 They change three times a second, to be read: each is the mean of the
 captures shown since the last change. A change of the settings shows the
-new values at once.
+new values at once; after one of the time base, a scale or a probe there are
+none until a capture comes that was taken with it, and the capture shown
+can not be saved before. `Clipped` at the end of the row of a channel tells
+that its signal goes beyond what the device captures at its scale and
+position: its voltages are off then.
 
 `Time cursors` and `Voltage cursors` put two cursors each on the screen, to
 drag where needed. Times are read from the trigger point, voltages in the

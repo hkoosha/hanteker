@@ -137,6 +137,7 @@ pub fn math(op: MathOp, traces: [(&Trace, Volts); 2]) -> Option<Math> {
             curve: combine(&ch1.curve, &ch2.curve),
             curve_step: ch1.curve_step,
             whole: combine(&ch1.whole, &ch2.whole),
+            clipped: ch1.clipped || ch2.clipped,
         },
         per_div,
         unit: op.unit(),
@@ -324,6 +325,7 @@ mod tests {
             start_div: 0.0,
             curve: Vec::new(),
             curve_step: 0,
+            clipped: false,
         }
     }
 

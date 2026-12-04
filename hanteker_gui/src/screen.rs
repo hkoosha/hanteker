@@ -44,6 +44,10 @@ pub struct Trace {
     pub curve_step: usize,
     /// All the samples of the capture, those beyond the screen included.
     pub whole: Vec<f32>,
+    /// Some of the samples on the screen are at the end of what the device
+    /// captures, 0 or 255: the signal may go further, and its levels are
+    /// more than they seem.
+    pub clipped: bool,
 }
 
 /// Samples this many per division or more need no curve between them.
@@ -173,6 +177,14 @@ pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
             let first = left.floor() as usize;
             let end = (right.ceil() as usize + 1).min(divs.len());
             let first = first.min(end);
+            let clipped = capture
+                .data
+                .iter()
+                .skip(idx)
+                .step_by(step)
+                .take(end)
+                .skip(first)
+                .any(|&raw| raw == u8::MIN || raw == u8::MAX);
             let curve_step = if per_div < DENSE_PER_DIV {
                 (DENSE_PER_DIV / per_div).ceil() as usize
             } else {
@@ -186,6 +198,7 @@ pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
                 per_div,
                 start_div: (first as f32 - edge) / per_div,
                 whole: divs,
+                clipped,
             }
         })
         .collect()
@@ -851,10 +864,33 @@ mod tests {
         let capture = Capture {
             channels: vec![1],
             data: vec![128; 600],
+            applied: 0,
         };
         let trace = &decode(&capture, 100.0)[0];
         assert_eq!(trace.divs.len(), 600);
         assert_eq!(trace.start_div, 3.0);
+    }
+
+    #[test]
+    fn clipped() {
+        let at = |raw: u8, place: usize| {
+            let mut data = vec![128u8; 1200];
+            data[place] = raw;
+            let capture = Capture {
+                channels: vec![1],
+                data,
+                applied: 0,
+            };
+            decode(&capture, 50.0)[0].clipped
+        };
+        // 50 samples a division: 600 on the screen, from 300 on.
+        assert!(!at(128, 600));
+        assert!(at(255, 600));
+        assert!(at(0, 300));
+        assert!(at(0, 900));
+        // Beyond the screen it does not count.
+        assert!(!at(255, 100));
+        assert!(!at(0, 1100));
     }
 
     fn capture(channels: Vec<usize>) -> Capture {
@@ -862,6 +898,7 @@ mod tests {
         Capture {
             channels,
             data: (0..samples).map(|i| (i % 251) as u8).collect(),
+            applied: 0,
         }
     }
 
