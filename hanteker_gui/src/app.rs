@@ -413,20 +413,20 @@ impl HantekerApp {
                     }
                     self.dmm_reading = Some(reading);
                 }
-                Event::Function(function) => {
+                Event::Function(function, applied) => {
                     // As with the settings: not while a change is on its way.
-                    if self.applied.as_ref() == Some(&self.settings) {
+                    if self.device.is_current(applied) {
                         self.settings.function = function;
                         self.applied = Some(self.settings.clone());
                     }
                 }
-                Event::Awg(read) => match (read, &self.awg_applied) {
+                Event::Awg(read, applied) => match (read, &self.awg_applied) {
                     (Some(read), None) => {
                         self.awg = AwgSettings::from_readback(&read);
                         self.awg_applied = Some(self.awg.clone());
                     }
                     // Not while a change made here is still on its way.
-                    (Some(read), Some(applied)) if *applied == self.awg => {
+                    (Some(read), Some(_)) if self.device.is_current(applied) => {
                         self.awg.follow(&read);
                         self.awg_applied = Some(self.awg.clone());
                     }
@@ -438,11 +438,8 @@ impl HantekerApp {
                     _ => {}
                 },
                 // Not while a change made here is still on its way.
-                Event::TestSignal(read) => {
-                    if self
-                        .test_signal_applied
-                        .is_none_or(|applied| applied == self.test_signal)
-                    {
+                Event::TestSignal(read, applied) => {
+                    if self.test_signal_applied.is_none() || self.device.is_current(applied) {
                         self.test_signal = read;
                         self.test_signal_applied = Some(read);
                     }
@@ -454,12 +451,12 @@ impl HantekerApp {
                         function_name(&function).to_lowercase()
                     ));
                 }
-                Event::Settings(raw) => {
+                Event::Settings(raw, applied) => {
                     // Follow what was changed on the device itself, with its
                     // controls or as a consequence of a change made here:
                     // moving a channel moves its trigger level along. Not
                     // while a change made here is still on its way, though.
-                    if self.applied.as_ref() == Some(&self.settings) {
+                    if self.device.is_current(applied) {
                         self.settings.follow_raw(&raw);
                         self.applied = Some(self.settings.clone());
                     }

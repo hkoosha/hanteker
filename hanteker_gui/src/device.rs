@@ -1,7 +1,8 @@
 //! Worker thread owning the USB device, so that the UI never blocks on USB.
 
+use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,6 +41,18 @@ const IDLE_POLL: Duration = Duration::from_millis(1000);
 /// So this many captures after such a change are looked at, and dropped if
 /// they look like that: see [`layout_is_wrong`].
 const SUSPECT_CAPTURES: u32 = 3;
+/// How many events may wait for the window before those that are only good
+/// while they are new are not sent any more: captures, readings of the
+/// multimeter, that the device is waiting.
+///
+/// The window takes the events when it is drawn, and a window that is not
+/// seen is not drawn: minimised, on another desktop or behind others it
+/// took none, dozens of captures a second built up, and it stood still
+/// working through them all when it was turned to again.
+const EVENTS_WAITING_MOST: usize = 4;
+/// How far from the value between them most samples are in a capture that
+/// is taken for [`half_empty`]: more than noise is.
+const HALF_EMPTY_APART: u8 = 8;
 
 /// The mean difference between samples `step` apart.
 fn mean_step(data: &[u8], step: usize) -> f32 {
@@ -83,6 +96,33 @@ fn layout_is_wrong(data: &[u8], channels: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a capture of one channel has the samples in every second place
+/// only, and the same value in all the places between.
+///
+/// One capture in a hundred or two of a single channel is like that, with
+/// 0 between the samples, at 1 us per division on a 2C72: half as many
+/// samples, of half the time. It is so in the memory of the device, not in
+/// the reading of it: read again, the capture is the same. Drawn, it is a
+/// filled shape from the signal down to the edge of the screen.
+///
+/// A signal does not do that: it would have to be of half the sample rate
+/// to one part in a thousand, and clipped.
+fn half_empty(data: &[u8]) -> bool {
+    let places = |first: usize| data.iter().skip(first).step_by(2);
+    [0, 1].into_iter().any(|empty| {
+        let Some(&fill) = places(empty).next() else {
+            return false;
+        };
+        let others = places(1 - empty).count();
+        places(empty).all(|&sample| sample == fill)
+            && places(1 - empty)
+                .filter(|sample| sample.abs_diff(fill) >= HALF_EMPTY_APART)
+                .count()
+                * 4
+                > others * 3
+    })
 }
 
 /// How quick the device is to be about starting again after a capture, if
@@ -177,6 +217,10 @@ pub struct Capture {
     pub data: Vec<u8>,
 }
 
+/// How many [`Command::Apply`] the worker had carried out when it read
+/// something back: what was read is older than a change sent after those.
+pub type Applied = u64;
+
 pub enum Event {
     /// Device name, its current scope settings if they could be read, and
     /// whether it has a generator if it tells.
@@ -187,14 +231,14 @@ pub enum Event {
     Firmware(Option<FirmwarePatch>),
     /// Settings read back after changing some: the device adjusts related
     /// ones on its own.
-    Settings(RawScopeSettings),
+    Settings(RawScopeSettings, Applied),
     /// The function the device is in, read along with the settings.
-    Function(DeviceFunction),
+    Function(DeviceFunction, Applied),
     /// The generator settings, read while the device is switched to the
     /// generator. `None` if the device does not tell them.
-    Awg(Option<AwgReadback>),
+    Awg(Option<AwgReadback>, Applied),
     /// The square that a device without a generator puts out instead.
-    TestSignal(TestSignal),
+    TestSignal(TestSignal, Applied),
     /// The device refused to switch to this function: it does not have it.
     FunctionUnavailable(DeviceFunction),
     Capture(Capture),
@@ -215,15 +259,27 @@ pub struct DeviceHandle {
     thread: Option<thread::JoinHandle<()>>,
     /// The thread has left the device in order and ended.
     done: Arc<AtomicBool>,
+    /// Events sent and not taken yet: see [`EVENTS_WAITING_MOST`].
+    waiting: Arc<AtomicUsize>,
+    /// [`Command::Apply`] sent so far.
+    applies: Cell<Applied>,
 }
 
 impl Drop for DeviceHandle {
     /// Waits until the device is left in order: out of remote control, the
     /// scope running or stopped as it was.
+    ///
+    /// Not for longer than [`QUIT_TIMEOUT`]: the device does not answer
+    /// while it finds its settings, for up to half a minute, and the window
+    /// is closed meanwhile. It is not locked then.
     fn drop(&mut self) {
         let _ = self.tx.send(Command::Quit);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            if wait_done(&self.done) {
+                let _ = thread.join();
+            } else {
+                warn!("the device thread does not end, leaving it");
+            }
         }
     }
 }
@@ -232,28 +288,45 @@ impl Drop for DeviceHandle {
 /// order. Longer than anything but the device finding its settings.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Waits for the worker to have left the device in order, for no longer than
+/// [`QUIT_TIMEOUT`]. Returns whether it has.
+fn wait_done(done: &AtomicBool) -> bool {
+    let since = Instant::now();
+    while !done.load(Ordering::Relaxed) {
+        if since.elapsed() >= QUIT_TIMEOUT {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 impl DeviceHandle {
     pub fn spawn(ctx: egui::Context) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let done = Arc::new(AtomicBool::new(false));
         let ended = done.clone();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let sent = waiting.clone();
         let thread = thread::Builder::new()
             .name("hantek-usb".to_string())
-            .spawn(move || {
-                Worker::new(cmd_rx, event_tx, ctx).run();
-                ended.store(true, Ordering::Relaxed);
-            })
+            .spawn(move || Worker::new(cmd_rx, event_tx, sent, ended, ctx).run())
             .expect("failed to spawn the device thread");
         Self {
             tx: cmd_tx,
             rx: event_rx,
             thread: Some(thread),
             done,
+            waiting,
+            applies: Cell::new(0),
         }
     }
 
     pub fn send(&self, command: Command) {
+        if matches!(command, Command::Apply(_)) {
+            self.applies.set(self.applies.get() + 1);
+        }
         if self.tx.send(command).is_err() {
             warn!("device thread is gone");
         }
@@ -267,21 +340,31 @@ impl DeviceHandle {
         let done = self.done.clone();
         move || {
             let _ = tx.send(Command::Quit);
-            let since = Instant::now();
-            while !done.load(Ordering::Relaxed) && since.elapsed() < QUIT_TIMEOUT {
-                thread::sleep(Duration::from_millis(10));
-            }
+            wait_done(&done);
         }
     }
 
+    /// Whether what was read back after `applied` changes is as new as what
+    /// was sent: older is not to be shown, a change sent since would be
+    /// undone on the screen until it is read back too.
+    pub fn is_current(&self, applied: Applied) -> bool {
+        applied == self.applies.get()
+    }
+
     pub fn poll(&self) -> impl Iterator<Item = Event> + '_ {
-        self.rx.try_iter()
+        self.rx.try_iter().inspect(|_| {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        })
     }
 }
 
 struct Worker {
     rx: Receiver<Command>,
     tx: Sender<Event>,
+    /// Events sent and not taken yet: see [`EVENTS_WAITING_MOST`].
+    waiting: Arc<AtomicUsize>,
+    /// Set once the device is left in order and the worker is gone.
+    done: Arc<AtomicBool>,
     ctx: egui::Context,
     usb: Option<rusb::Context>,
     device: Option<Hantek2D42>,
@@ -291,6 +374,10 @@ struct Worker {
     suspect_captures: u32,
     /// Settings were changed and not read back yet.
     readback_pending: bool,
+    /// [`Event::Waiting`] was sent, and no capture since.
+    told_waiting: bool,
+    /// [`Command::Apply`] carried out so far, one for each sent.
+    applied: Applied,
     /// When to read the function and the settings back if nothing else does.
     next_poll: Instant,
     /// The device is locked while acquiring: it leaves its keys and its
@@ -340,11 +427,28 @@ fn is_device_gone(error: &Hantek2D42Error) -> bool {
     )
 }
 
+impl Drop for Worker {
+    /// Leaves the device in order when the worker ends, also when it ends
+    /// with a panic: the device stays locked until it is told otherwise.
+    fn drop(&mut self) {
+        self.disconnect();
+        self.done.store(true, Ordering::Relaxed);
+    }
+}
+
 impl Worker {
-    fn new(rx: Receiver<Command>, tx: Sender<Event>, ctx: egui::Context) -> Self {
+    fn new(
+        rx: Receiver<Command>,
+        tx: Sender<Event>,
+        waiting: Arc<AtomicUsize>,
+        done: Arc<AtomicBool>,
+        ctx: egui::Context,
+    ) -> Self {
         Self {
             rx,
             tx,
+            waiting,
+            done,
             ctx,
             usb: None,
             device: None,
@@ -355,6 +459,8 @@ impl Worker {
             },
             suspect_captures: 0,
             readback_pending: false,
+            told_waiting: false,
+            applied: 0,
             next_poll: Instant::now(),
             locked: false,
             was_running: true,
@@ -368,9 +474,29 @@ impl Worker {
     }
 
     fn emit(&self, event: Event) {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         // If the UI is gone the next recv() ends the thread.
         let _ = self.tx.send(event);
         self.ctx.request_repaint();
+    }
+
+    /// Sends an event that is only good while it is new, unless the window
+    /// has not taken the ones before: see [`EVENTS_WAITING_MOST`].
+    /// Returns whether it was sent.
+    fn emit_news(&self, event: Event) -> bool {
+        let send = self.waiting.load(Ordering::Relaxed) < EVENTS_WAITING_MOST;
+        if send {
+            self.emit(event);
+        }
+        send
+    }
+
+    /// Tells the window that the device has no capture for it yet: once,
+    /// not every time it is asked, for each event has the window drawn anew.
+    fn tell_waiting(&mut self) {
+        if !self.told_waiting && self.emit_news(Event::Waiting) {
+            self.told_waiting = true;
+        }
     }
 
     fn acquiring(&self) -> bool {
@@ -421,7 +547,7 @@ impl Worker {
                 }
             }
         }
-        self.disconnect();
+        // Dropping the worker leaves the device in order.
     }
 
     fn handle(&mut self, command: Command) {
@@ -444,6 +570,7 @@ impl Worker {
                 self.emit(Event::Disconnected);
             }
             Command::Apply(actions) => {
+                self.applied += 1;
                 self.apply(actions);
                 self.readback_pending = self.device.is_some();
             }
@@ -482,6 +609,7 @@ impl Worker {
             }
             Command::Acquire(acquire) => {
                 debug!("acquire: {:?}", acquire);
+                self.told_waiting = false;
                 let was = self.acquire.mode;
                 if !self.acquire.channels.is_empty() && acquire.channels != self.acquire.channels {
                     self.suspect_captures = SUSPECT_CAPTURES;
@@ -668,17 +796,17 @@ impl Worker {
         match device.read_scope_settings() {
             Ok(settings) => {
                 if let Ok(function) = function {
-                    self.emit(Event::Function(function));
+                    self.emit(Event::Function(function, self.applied));
                 }
-                self.emit(Event::Settings(settings));
+                self.emit(Event::Settings(settings, self.applied));
             }
             Err(error) => return self.fail(error),
         }
         match awg {
-            Some(Ok(awg)) => self.emit(Event::Awg(Some(awg))),
+            Some(Ok(awg)) => self.emit(Event::Awg(Some(awg), self.applied)),
             Some(Err(error)) => {
                 debug!("can not read the generator: {}", error);
-                self.emit(Event::Awg(None));
+                self.emit(Event::Awg(None, self.applied));
             }
             None => {}
         }
@@ -701,7 +829,7 @@ impl Worker {
             })
         });
         match read {
-            Ok(signal) => self.emit(Event::TestSignal(signal)),
+            Ok(signal) => self.emit(Event::TestSignal(signal, self.applied)),
             Err(error) => debug!("can not read the test signal: {}", error),
         }
     }
@@ -713,7 +841,7 @@ impl Worker {
         match device.read_dmm() {
             Ok(reading) => {
                 self.dmm_failing = false;
-                self.emit(Event::Dmm(reading));
+                self.emit_news(Event::Dmm(reading));
             }
             Err(error) if is_device_gone(&error) => self.fail(error),
             Err(error) => {
@@ -770,13 +898,28 @@ impl Worker {
         }
     }
 
-    /// Reports an error; drops the device if it has gone away.
+    /// Reports an error and stops acquiring, leaving the device as `Stop`
+    /// does; drops the device if it has gone away.
     fn fail(&mut self, error: Hantek2D42Error) {
         let was_acquiring = self.acquiring();
+        let gone = is_device_gone(&error);
         self.acquire.mode = AcquireMode::Stop;
         self.emit(Event::Error(error.to_string()));
-        if is_device_gone(&error) {
-            self.device = None;
+        // The device stays locked until it is told otherwise, and keeps the
+        // timing of its restart. An I/O error is taken for an unplugged
+        // device, but it may still be there: if it is gone, this fails at
+        // once.
+        if was_acquiring && let Err(error) = self.end_acquiring() {
+            debug!("can not restore the scope: {}", error);
+        }
+        if gone {
+            if let Some(mut device) = self.device.take()
+                && self.locked
+                && let Err(error) = device.set_remote_control(false)
+            {
+                debug!("can not unlock the device: {}", error);
+            }
+            self.locked = false;
             self.emit(Event::Disconnected);
         } else if was_acquiring {
             self.emit(Event::AcquireStopped);
@@ -804,7 +947,7 @@ impl Worker {
         debug!("capture of {} bytes took {:?}", total, started.elapsed());
         match result {
             Ok(None) => {
-                self.emit(Event::Waiting);
+                self.tell_waiting();
                 thread::sleep(if self.fast {
                     WAIT_DELAY_FAST
                 } else {
@@ -817,14 +960,25 @@ impl Worker {
             {
                 debug!("dropped a capture of other channels than asked for");
                 self.suspect_captures -= 1;
-                self.emit(Event::Waiting);
+                self.tell_waiting();
+            }
+            Ok(Some(data)) if self.acquire.channels.len() == 1 && half_empty(&data) => {
+                debug!("dropped a capture with every second sample missing");
+                self.tell_waiting();
             }
             Ok(Some(data)) => {
                 self.suspect_captures = self.suspect_captures.saturating_sub(1);
-                self.emit(Event::Capture(Capture {
+                let capture = Event::Capture(Capture {
                     channels: self.acquire.channels.clone(),
                     data,
-                }));
+                });
+                // The one capture that was asked for is not to be lost.
+                if self.acquire.mode == AcquireMode::Single {
+                    self.emit(capture);
+                } else {
+                    self.emit_news(capture);
+                }
+                self.told_waiting = false;
                 if self.acquire.mode == AcquireMode::Single {
                     self.acquire.mode = AcquireMode::Stop;
                     self.emit(Event::AcquireStopped);
@@ -836,7 +990,7 @@ impl Worker {
                     }
                 }
             }
-            Err(error) if is_timeout(&error) => self.emit(Event::Waiting),
+            Err(error) if is_timeout(&error) => self.tell_waiting(),
             Err(error) => self.fail(error),
         }
     }
@@ -887,5 +1041,27 @@ mod tests {
         assert!(!layout_is_wrong(&crossing, 2));
         // A flat line is one channel.
         assert!(!layout_is_wrong(&[130; 1200], 1));
+    }
+
+    #[test]
+    fn half_empty_captures() {
+        let one = signal(130.0, 1200);
+        // As the device sends them: 0 first, a sample, 0, the next.
+        assert!(half_empty(&interleave(&[0; 600], &one[..600])));
+        assert!(half_empty(&interleave(&one[..600], &[3; 600])));
+        assert!(!half_empty(&one));
+        // Flat lines, at the edge of the screen too, and nothing at all.
+        assert!(!half_empty(&[130; 1200]));
+        assert!(!half_empty(&[0; 1200]));
+        assert!(!half_empty(&[]));
+        // A signal that is clipped at the bottom now and then.
+        let clipped: Vec<u8> = one
+            .iter()
+            .map(|s| s.saturating_sub(128).saturating_mul(20))
+            .collect();
+        assert!(!half_empty(&clipped));
+        // Noise of one step around a flat line.
+        let noise: Vec<u8> = (0..1200).map(|i| 130 + (i % 2) as u8).collect();
+        assert!(!half_empty(&noise));
     }
 }
