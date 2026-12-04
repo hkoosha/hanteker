@@ -294,6 +294,123 @@ fn time_offset_position(time_scale: u8, secs: f32) -> Option<u16> {
         .then_some(position as u16)
 }
 
+// The codes the device has for what can be set. For each of these the codes
+// are in the order of the variants, which reading back relies on.
+
+fn coupling_code(coupling: &Coupling) -> u8 {
+    match coupling {
+        Coupling::AC => SCOPE_VAL_COUPLING_AC,
+        Coupling::DC => SCOPE_VAL_COUPLING_DC,
+        Coupling::GND => SCOPE_VAL_COUPLING_GND,
+    }
+}
+
+fn probe_code(probe: &Probe) -> u8 {
+    match probe {
+        Probe::X1 => SCOPE_VAL_PROBE_X1,
+        Probe::X10 => SCOPE_VAL_PROBE_X10,
+        Probe::X100 => SCOPE_VAL_PROBE_X100,
+        Probe::X1000 => SCOPE_VAL_PROBE_X1000,
+    }
+}
+
+fn scale_code(scale: &Scale) -> u8 {
+    match scale {
+        Scale::mv10 => SCOPE_VAL_SCALE_10mV,
+        Scale::mv20 => SCOPE_VAL_SCALE_20mV,
+        Scale::mv50 => SCOPE_VAL_SCALE_50mV,
+        Scale::mv100 => SCOPE_VAL_SCALE_100mV,
+        Scale::mv200 => SCOPE_VAL_SCALE_200mV,
+        Scale::mv500 => SCOPE_VAL_SCALE_500mV,
+        Scale::v1 => SCOPE_VAL_SCALE_1V,
+        Scale::v2 => SCOPE_VAL_SCALE_2V,
+        Scale::v5 => SCOPE_VAL_SCALE_5V,
+        Scale::v10 => SCOPE_VAL_SCALE_10V,
+    }
+}
+
+fn time_scale_code(time_scale: &TimeScale) -> u8 {
+    match time_scale {
+        TimeScale::ns5 => SCOPE_VAL_SCALE_TIME_5ns,
+        TimeScale::ns10 => SCOPE_VAL_SCALE_TIME_10ns,
+        TimeScale::ns20 => SCOPE_VAL_SCALE_TIME_20ns,
+        TimeScale::ns50 => SCOPE_VAL_SCALE_TIME_50ns,
+        TimeScale::ns100 => SCOPE_VAL_SCALE_TIME_100ns,
+        TimeScale::ns200 => SCOPE_VAL_SCALE_TIME_200ns,
+        TimeScale::ns500 => SCOPE_VAL_SCALE_TIME_500ns,
+        TimeScale::us1 => SCOPE_VAL_SCALE_TIME_1us,
+        TimeScale::us2 => SCOPE_VAL_SCALE_TIME_2us,
+        TimeScale::us5 => SCOPE_VAL_SCALE_TIME_5us,
+        TimeScale::us10 => SCOPE_VAL_SCALE_TIME_10us,
+        TimeScale::us20 => SCOPE_VAL_SCALE_TIME_20us,
+        TimeScale::us50 => SCOPE_VAL_SCALE_TIME_50us,
+        TimeScale::us100 => SCOPE_VAL_SCALE_TIME_100us,
+        TimeScale::us200 => SCOPE_VAL_SCALE_TIME_200us,
+        TimeScale::us500 => SCOPE_VAL_SCALE_TIME_500us,
+        TimeScale::ms1 => SCOPE_VAL_SCALE_TIME_1ms,
+        TimeScale::ms2 => SCOPE_VAL_SCALE_TIME_2ms,
+        TimeScale::ms5 => SCOPE_VAL_SCALE_TIME_5ms,
+        TimeScale::ms10 => SCOPE_VAL_SCALE_TIME_10ms,
+        TimeScale::ms20 => SCOPE_VAL_SCALE_TIME_20ms,
+        TimeScale::ms50 => SCOPE_VAL_SCALE_TIME_50ms,
+        TimeScale::ms100 => SCOPE_VAL_SCALE_TIME_100ms,
+        TimeScale::ms200 => SCOPE_VAL_SCALE_TIME_200ms,
+        TimeScale::ms500 => SCOPE_VAL_SCALE_TIME_500ms,
+        TimeScale::s1 => SCOPE_VAL_SCALE_TIME_1s,
+        TimeScale::s2 => SCOPE_VAL_SCALE_TIME_2s,
+        TimeScale::s5 => SCOPE_VAL_SCALE_TIME_5s,
+        TimeScale::s10 => SCOPE_VAL_SCALE_TIME_10s,
+        TimeScale::s20 => SCOPE_VAL_SCALE_TIME_20s,
+        TimeScale::s50 => SCOPE_VAL_SCALE_TIME_50s,
+        TimeScale::s100 => SCOPE_VAL_SCALE_TIME_100s,
+        TimeScale::s200 => SCOPE_VAL_SCALE_TIME_200s,
+        TimeScale::s500 => SCOPE_VAL_SCALE_TIME_500s,
+    }
+}
+
+fn trigger_slope_code(trigger_slope: &TriggerSlope) -> u8 {
+    match trigger_slope {
+        TriggerSlope::Rising => SCOPE_VAL_TRIGGER_SLOPE_RISING,
+        TriggerSlope::Falling => SCOPE_VAL_TRIGGER_SLOPE_FALLING,
+        TriggerSlope::Both => SCOPE_VAL_TRIGGER_SLOPE_BOTH,
+    }
+}
+
+fn trigger_mode_code(trigger_mode: &TriggerMode) -> u8 {
+    match trigger_mode {
+        TriggerMode::Auto => SCOPE_VAL_TRIGGER_MODE_AUTO,
+        TriggerMode::Normal => SCOPE_VAL_TRIGGER_MODE_NORMAL,
+        TriggerMode::Single => SCOPE_VAL_TRIGGER_MODE_SINGLE,
+    }
+}
+
+fn awg_type_code(awg_type: &AwgType) -> u8 {
+    match awg_type {
+        AwgType::Square => AWG_VAL_TYPE_SQUARE,
+        AwgType::Ramp => AWG_VAL_TYPE_RAMP,
+        AwgType::Sin => AWG_VAL_TYPE_SIN,
+        AwgType::Trap => AWG_VAL_TYPE_TRAP,
+        AwgType::Arb1 => AWG_VAL_TYPE_ARB1,
+        AwgType::Arb2 => AWG_VAL_TYPE_ARB2,
+        AwgType::Arb3 => AWG_VAL_TYPE_ARB3,
+        AwgType::Arb4 => AWG_VAL_TYPE_ARB4,
+    }
+}
+
+/// A level of the generator as the device takes it: millivolts, and 1 for
+/// a negative one.
+fn awg_level_value(volts: f32) -> (u16, u16) {
+    let millivolts = (volts.abs() * 1000.0).round() as u16;
+    (millivolts, volts.is_sign_negative() as u16)
+}
+
+/// A level of the generator as the device tells it: millivolts in the first
+/// two bytes, the third 1 for a negative one.
+fn awg_level_volts(raw: [u8; 4]) -> f32 {
+    let volts = u16::from_le_bytes([raw[0], raw[1]]) as f32 / 1000.0;
+    if raw[2] == 1 { -volts } else { volts }
+}
+
 /// A level of the generator, to either side of zero.
 fn check_level(what: &str, volts: f32) -> Result<(), Hantek2D42Error> {
     if (-AWG_MAX_LEVEL..=AWG_MAX_LEVEL).contains(&volts) {
@@ -313,6 +430,47 @@ fn check_duty(what: &str, duty: f32) -> Result<(), Hantek2D42Error> {
         Err(Hantek2D42Error::InvalidArgument(format!(
             "a {what} of {duty}, it is 0 to 1"
         )))
+    }
+}
+
+/// The reading in the reply to the multimeter read, of which the length and
+/// the markers have been checked.
+fn parse_dmm(reply: &[u8]) -> DmmReading {
+    let digit = |raw: u8| match raw {
+        0..=9 => DmmDigit::Digit(raw),
+        b'L' => DmmDigit::Overload,
+        _ => DmmDigit::Blank,
+    };
+    DmmReading {
+        mode: DmmMode::my_iter().nth(reply[3] as usize),
+        ac: match reply[4] {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        },
+        negative: reply[5] != 0,
+        decimals: reply[6].min(3),
+        digits: [
+            digit(reply[7]),
+            digit(reply[8]),
+            digit(reply[9]),
+            digit(reply[10]),
+        ],
+        prefix: match reply[11] {
+            0 => DmmPrefix::Nano,
+            1 => DmmPrefix::Micro,
+            2 => DmmPrefix::Milli,
+            3 => DmmPrefix::Kilo,
+            4 => DmmPrefix::Mega,
+            _ => DmmPrefix::None,
+        },
+        unit: match reply[12] {
+            0 => DmmUnit::Ampere,
+            1 => DmmUnit::Volt,
+            2 => DmmUnit::Ohm,
+            3 => DmmUnit::Farad,
+            _ => DmmUnit::None,
+        },
     }
 }
 
@@ -718,7 +876,9 @@ impl Hantek2D42 {
                 failed_action: FAILED_ACTION,
             }
         })?;
-        // Marker, length, function group, command, value.
+        // The device sets the function group, the command and the value: the
+        // first two bytes are left from what it sent before, samples after
+        // a capture, and are no marker to go by.
         if len != 5 || reply[2] != 3 || reply[3] != 0 {
             return Err(Hantek2D42Error::UnexpectedReply {
                 failed_action: FAILED_ACTION,
@@ -761,7 +921,9 @@ impl Hantek2D42 {
                 failed_action: FAILED_ACTION,
             }
         })?;
-        // Marker, length, function group, command, value.
+        // The device sets the function group, the command and the value: the
+        // first two bytes are left from what it sent before, samples after
+        // a capture, and are no marker to go by.
         if len != 5 || reply[2] != 3 || reply[3] != SCREEN_REPLY_HAS_AWG || reply[4] > 1 {
             return Err(Hantek2D42Error::UnexpectedReply {
                 failed_action: FAILED_ACTION,
@@ -908,7 +1070,8 @@ impl Hantek2D42 {
                 failed_action: FAILED_ACTION,
             }
         })?;
-        // Marker, length, function group, command, the text.
+        // The device sets the function group, the command and the text: the
+        // first two bytes are left from what it sent before.
         if len < 4 + SERIAL_LEN || reply[2] != 3 || reply[3] != SCREEN_READ_SERIAL {
             return Err(Hantek2D42Error::UnexpectedReply {
                 failed_action: FAILED_ACTION,
@@ -981,11 +1144,7 @@ impl Hantek2D42 {
                 2 => SCOPE_COUPLING_CH2,
                 _ => unreachable!(),
             })
-            .set_val0(match coupling {
-                Coupling::AC => SCOPE_VAL_COUPLING_AC,
-                Coupling::DC => SCOPE_VAL_COUPLING_DC,
-                Coupling::GND => SCOPE_VAL_COUPLING_GND,
-            })
+            .set_val0(coupling_code(&coupling))
             .into();
 
         self.usb
@@ -1010,12 +1169,7 @@ impl Hantek2D42 {
                 2 => SCOPE_PROBE_X_CH2,
                 _ => unreachable!(),
             })
-            .set_val0(match probe {
-                Probe::X1 => SCOPE_VAL_PROBE_X1,
-                Probe::X10 => SCOPE_VAL_PROBE_X10,
-                Probe::X100 => SCOPE_VAL_PROBE_X100,
-                Probe::X1000 => SCOPE_VAL_PROBE_X1000,
-            })
+            .set_val0(probe_code(&probe))
             .into();
 
         self.usb
@@ -1040,18 +1194,7 @@ impl Hantek2D42 {
                 2 => SCOPE_SCALE_CH2,
                 _ => unreachable!(),
             })
-            .set_val0(match scale {
-                Scale::mv10 => SCOPE_VAL_SCALE_10mV,
-                Scale::mv20 => SCOPE_VAL_SCALE_20mV,
-                Scale::mv50 => SCOPE_VAL_SCALE_50mV,
-                Scale::mv100 => SCOPE_VAL_SCALE_100mV,
-                Scale::mv200 => SCOPE_VAL_SCALE_200mV,
-                Scale::mv500 => SCOPE_VAL_SCALE_500mV,
-                Scale::v1 => SCOPE_VAL_SCALE_1V,
-                Scale::v2 => SCOPE_VAL_SCALE_2V,
-                Scale::v5 => SCOPE_VAL_SCALE_5V,
-                Scale::v10 => SCOPE_VAL_SCALE_10V,
-            })
+            .set_val0(scale_code(&scale))
             .into();
 
         self.usb
@@ -1468,42 +1611,7 @@ impl Hantek2D42 {
     // ================================================================== SCOPE
 
     pub fn set_time_scale(&mut self, time_scale: TimeScale) -> Result<(), Hantek2D42Error> {
-        let raw = match time_scale {
-            TimeScale::ns5 => SCOPE_VAL_SCALE_TIME_5ns,
-            TimeScale::ns10 => SCOPE_VAL_SCALE_TIME_10ns,
-            TimeScale::ns20 => SCOPE_VAL_SCALE_TIME_20ns,
-            TimeScale::ns50 => SCOPE_VAL_SCALE_TIME_50ns,
-            TimeScale::ns100 => SCOPE_VAL_SCALE_TIME_100ns,
-            TimeScale::ns200 => SCOPE_VAL_SCALE_TIME_200ns,
-            TimeScale::ns500 => SCOPE_VAL_SCALE_TIME_500ns,
-            TimeScale::us1 => SCOPE_VAL_SCALE_TIME_1us,
-            TimeScale::us2 => SCOPE_VAL_SCALE_TIME_2us,
-            TimeScale::us5 => SCOPE_VAL_SCALE_TIME_5us,
-            TimeScale::us10 => SCOPE_VAL_SCALE_TIME_10us,
-            TimeScale::us20 => SCOPE_VAL_SCALE_TIME_20us,
-            TimeScale::us50 => SCOPE_VAL_SCALE_TIME_50us,
-            TimeScale::us100 => SCOPE_VAL_SCALE_TIME_100us,
-            TimeScale::us200 => SCOPE_VAL_SCALE_TIME_200us,
-            TimeScale::us500 => SCOPE_VAL_SCALE_TIME_500us,
-            TimeScale::ms1 => SCOPE_VAL_SCALE_TIME_1ms,
-            TimeScale::ms2 => SCOPE_VAL_SCALE_TIME_2ms,
-            TimeScale::ms5 => SCOPE_VAL_SCALE_TIME_5ms,
-            TimeScale::ms10 => SCOPE_VAL_SCALE_TIME_10ms,
-            TimeScale::ms20 => SCOPE_VAL_SCALE_TIME_20ms,
-            TimeScale::ms50 => SCOPE_VAL_SCALE_TIME_50ms,
-            TimeScale::ms100 => SCOPE_VAL_SCALE_TIME_100ms,
-            TimeScale::ms200 => SCOPE_VAL_SCALE_TIME_200ms,
-            TimeScale::ms500 => SCOPE_VAL_SCALE_TIME_500ms,
-            TimeScale::s1 => SCOPE_VAL_SCALE_TIME_1s,
-            TimeScale::s2 => SCOPE_VAL_SCALE_TIME_2s,
-            TimeScale::s5 => SCOPE_VAL_SCALE_TIME_5s,
-            TimeScale::s10 => SCOPE_VAL_SCALE_TIME_10s,
-            TimeScale::s20 => SCOPE_VAL_SCALE_TIME_20s,
-            TimeScale::s50 => SCOPE_VAL_SCALE_TIME_50s,
-            TimeScale::s100 => SCOPE_VAL_SCALE_TIME_100s,
-            TimeScale::s200 => SCOPE_VAL_SCALE_TIME_200s,
-            TimeScale::s500 => SCOPE_VAL_SCALE_TIME_500s,
-        };
+        let raw = time_scale_code(&time_scale);
 
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(SCOPE_SCALE_TIME)
@@ -1578,11 +1686,7 @@ impl Hantek2D42 {
     ) -> Result<(), Hantek2D42Error> {
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(SCOPE_TRIGGER_SLOPE)
-            .set_val0(match trigger_slope {
-                TriggerSlope::Rising => SCOPE_VAL_TRIGGER_SLOPE_RISING,
-                TriggerSlope::Falling => SCOPE_VAL_TRIGGER_SLOPE_FALLING,
-                TriggerSlope::Both => SCOPE_VAL_TRIGGER_SLOPE_BOTH,
-            })
+            .set_val0(trigger_slope_code(&trigger_slope))
             .into();
 
         self.usb
@@ -1597,11 +1701,7 @@ impl Hantek2D42 {
     pub fn set_trigger_mode(&mut self, trigger_mode: TriggerMode) -> Result<(), Hantek2D42Error> {
         let cmd: RawCommand = Self::cmd(FUNC_SCOPE_SETTING)
             .set_cmd(SCOPE_TRIGGER_MODE)
-            .set_val0(match trigger_mode {
-                TriggerMode::Auto => SCOPE_VAL_TRIGGER_MODE_AUTO,
-                TriggerMode::Normal => SCOPE_VAL_TRIGGER_MODE_NORMAL,
-                TriggerMode::Single => SCOPE_VAL_TRIGGER_MODE_SINGLE,
-            })
+            .set_val0(trigger_mode_code(&trigger_mode))
             .into();
 
         self.usb
@@ -1710,42 +1810,7 @@ impl Hantek2D42 {
             });
         }
 
-        let digit = |raw: u8| match raw {
-            0..=9 => DmmDigit::Digit(raw),
-            b'L' => DmmDigit::Overload,
-            _ => DmmDigit::Blank,
-        };
-        Ok(DmmReading {
-            mode: DmmMode::my_iter().nth(reply[3] as usize),
-            ac: match reply[4] {
-                1 => Some(false),
-                2 => Some(true),
-                _ => None,
-            },
-            negative: reply[5] != 0,
-            decimals: reply[6].min(3),
-            digits: [
-                digit(reply[7]),
-                digit(reply[8]),
-                digit(reply[9]),
-                digit(reply[10]),
-            ],
-            prefix: match reply[11] {
-                0 => DmmPrefix::Nano,
-                1 => DmmPrefix::Micro,
-                2 => DmmPrefix::Milli,
-                3 => DmmPrefix::Kilo,
-                4 => DmmPrefix::Mega,
-                _ => DmmPrefix::None,
-            },
-            unit: match reply[12] {
-                0 => DmmUnit::Ampere,
-                1 => DmmUnit::Volt,
-                2 => DmmUnit::Ohm,
-                3 => DmmUnit::Farad,
-                _ => DmmUnit::None,
-            },
-        })
+        Ok(parse_dmm(&reply[..DMM_REPLY_LEN]))
     }
 
     // =================================================================== AWG
@@ -1753,16 +1818,7 @@ impl Hantek2D42 {
     pub fn set_awg_type(&mut self, awg_type: AwgType) -> Result<(), Hantek2D42Error> {
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
             .set_cmd(AWG_TYPE)
-            .set_val0(match awg_type {
-                AwgType::Square => AWG_VAL_TYPE_SQUARE,
-                AwgType::Ramp => AWG_VAL_TYPE_RAMP,
-                AwgType::Sin => AWG_VAL_TYPE_SIN,
-                AwgType::Trap => AWG_VAL_TYPE_TRAP,
-                AwgType::Arb1 => AWG_VAL_TYPE_ARB1,
-                AwgType::Arb2 => AWG_VAL_TYPE_ARB2,
-                AwgType::Arb3 => AWG_VAL_TYPE_ARB3,
-                AwgType::Arb4 => AWG_VAL_TYPE_ARB4,
-            })
+            .set_val0(awg_type_code(&awg_type))
             .into();
 
         self.usb
@@ -1799,12 +1855,7 @@ impl Hantek2D42 {
 
     pub fn set_awg_amplitude(&mut self, amplitude: f32) -> Result<(), Hantek2D42Error> {
         check_level("amplitude", amplitude)?;
-        let raw = (amplitude.abs() * 1000.0).round() as u16;
-        let sign = if amplitude.is_sign_negative() {
-            1u16
-        } else {
-            0u16
-        };
+        let (raw, sign) = awg_level_value(amplitude);
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
             .set_cmd(AWG_AMPLITUDE)
             .set_val_u16(raw, sign)
@@ -1821,12 +1872,7 @@ impl Hantek2D42 {
 
     pub fn set_awg_offset(&mut self, offset: f32) -> Result<(), Hantek2D42Error> {
         check_level("offset", offset)?;
-        let raw = (offset.abs() * 1000.0).round() as u16;
-        let sign = if offset.is_sign_negative() {
-            1u16
-        } else {
-            0u16
-        };
+        let (raw, sign) = awg_level_value(offset);
         let cmd: RawCommand = Self::cmd(FUNC_AWG_SETTING)
             .set_cmd(AWG_OFFSET)
             .set_val_u16(raw, sign)
@@ -1994,31 +2040,15 @@ impl Hantek2D42 {
     /// Reads the generator settings from the device. It answers on models
     /// without a generator as well.
     pub fn read_awg_settings(&mut self) -> Result<AwgReadback, Hantek2D42Error> {
-        let awg_type = match self.read_awg(AWG_TYPE)?[0] {
-            AWG_VAL_TYPE_SQUARE => AwgType::Square,
-            AWG_VAL_TYPE_RAMP => AwgType::Ramp,
-            AWG_VAL_TYPE_SIN => AwgType::Sin,
-            AWG_VAL_TYPE_TRAP => AwgType::Trap,
-            AWG_VAL_TYPE_ARB1 => AwgType::Arb1,
-            AWG_VAL_TYPE_ARB2 => AwgType::Arb2,
-            AWG_VAL_TYPE_ARB3 => AwgType::Arb3,
-            AWG_VAL_TYPE_ARB4 => AwgType::Arb4,
-            _ => {
-                return Err(Hantek2D42Error::UnexpectedReply {
-                    failed_action: "reading generator settings",
-                });
-            }
-        };
+        let code = self.read_awg(AWG_TYPE)?[0];
+        let awg_type = AwgType::my_iter()
+            .find(|awg_type| awg_type_code(awg_type) == code)
+            .ok_or(Hantek2D42Error::UnexpectedReply {
+                failed_action: "reading generator settings",
+            })?;
         let frequency = u32::from_le_bytes(self.read_awg(AWG_FREQ)?);
-        let millivolts = |raw: [u8; 4]| u16::from_le_bytes([raw[0], raw[1]]) as f32 / 1000.0;
-        let amplitude = millivolts(self.read_awg(AWG_AMPLITUDE)?);
-        let raw = self.read_awg(AWG_OFFSET)?;
-        // The third byte tells a negative offset.
-        let offset = if raw[2] == 1 {
-            -millivolts(raw)
-        } else {
-            millivolts(raw)
-        };
+        let amplitude = awg_level_volts(self.read_awg(AWG_AMPLITUDE)?);
+        let offset = awg_level_volts(self.read_awg(AWG_OFFSET)?);
         let percent = |raw: u8| raw as f32 / 100.0;
         let duty_square = percent(self.read_awg(AWG_SQUARE_DUTY)?[0]);
         let duty_ramp = percent(self.read_awg(AWG_RAMP_DUTY)?[0]);
@@ -2220,6 +2250,70 @@ mod tests {
             ..channel
         };
         assert_eq!(channel_offset_position(&unknown, 0.0), None);
+    }
+
+    #[test]
+    fn codes_in_order() {
+        // Reading back takes the code for the place among the variants.
+        let in_order = |codes: Vec<u8>| codes.iter().enumerate().all(|(i, &c)| c as usize == i);
+        assert!(in_order(
+            Coupling::my_iter().map(|v| coupling_code(&v)).collect()
+        ));
+        assert!(in_order(Probe::my_iter().map(|v| probe_code(&v)).collect()));
+        assert!(in_order(Scale::my_iter().map(|v| scale_code(&v)).collect()));
+        assert!(in_order(
+            TimeScale::my_iter().map(|v| time_scale_code(&v)).collect()
+        ));
+        assert!(in_order(
+            TriggerSlope::my_iter()
+                .map(|v| trigger_slope_code(&v))
+                .collect()
+        ));
+        assert!(in_order(
+            TriggerMode::my_iter()
+                .map(|v| trigger_mode_code(&v))
+                .collect()
+        ));
+        assert!(in_order(
+            AwgType::my_iter().map(|v| awg_type_code(&v)).collect()
+        ));
+        assert!(in_order(DmmMode::my_iter().map(|v| v as u8).collect()));
+    }
+
+    #[test]
+    fn dmm_readings() {
+        // DC volts, -12.34 V.
+        let reply = [0x55, 11, 1, 5, 1, 1, 2, 1, 2, 3, 4, 0xff, 1, 0x55];
+        let reading = parse_dmm(&reply);
+        assert_eq!(reading.mode, Some(DmmMode::DcV));
+        assert_eq!(reading.ac, Some(false));
+        assert_eq!(reading.digits_string(), "-12.34");
+        assert_eq!(reading.value(), Some(-12.34));
+        assert_eq!(reading.unit, DmmUnit::Volt);
+
+        // 1.5 kOhm.
+        let reply = [0x55, 11, 1, 8, 0, 0, 3, 1, 5, 0, 0, 3, 2, 0x55];
+        let reading = parse_dmm(&reply);
+        assert_eq!(reading.digits_string(), "1.500");
+        assert_eq!(reading.value(), Some(1500.0));
+
+        // Overload has no value.
+        let reply = [0x55, 11, 1, 8, 0, 0, 1, b' ', 0, b'L', 0, 3, 2, 0x55];
+        let reading = parse_dmm(&reply);
+        assert!(reading.is_overload());
+        assert_eq!(reading.value(), None);
+    }
+
+    #[test]
+    fn awg_levels() {
+        assert_eq!(awg_level_value(1.234), (1234, 0));
+        assert_eq!(awg_level_value(-0.5), (500, 1));
+        // What is sent comes back the same, as the device keeps it.
+        for volts in [0.0, 2.5, -2.5, -0.001, 1.234] {
+            let (millivolts, sign) = awg_level_value(volts);
+            let [low, high] = millivolts.to_le_bytes();
+            assert_eq!(awg_level_volts([low, high, sign as u8, 0]), volts);
+        }
     }
 
     #[test]

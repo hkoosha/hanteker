@@ -86,6 +86,9 @@ pub(crate) const SCOPE_START_RECV: u8 = 0x16;
 /// right after the other. `firmware/README.md` has the details, the depth of
 /// the memory, 3072 or 6144 samples a channel, and a patch of the firmware
 /// with which the read arrives.
+///
+/// Only with [`FUNC_SCOPE_READ`]: with [`FUNC_SCOPE_SETTING`] the same number
+/// is the self-calibration, which is never to be sent.
 #[allow(dead_code)]
 pub(crate) const SCOPE_READ_MEMORY: u8 = 0x17;
 
