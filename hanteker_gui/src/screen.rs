@@ -112,6 +112,33 @@ impl Trace {
         }
         Some((min, max, sum / self.divs.len() as f32))
     }
+
+    /// Where `values` are on the screen if there are `per_div` of them to
+    /// the division, the first one on the first sample: in divisions, from
+    /// the left edge and from the vertical centre.
+    fn placed<'a>(&self, values: &'a [f32], per_div: f32) -> impl Iterator<Item = [f32; 2]> + 'a {
+        let start_div = self.start_div;
+        values
+            .iter()
+            .enumerate()
+            .map(move |(i, &div)| [start_div + i as f32 / per_div, div])
+    }
+
+    /// Where the samples are on the screen.
+    pub fn samples(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        self.placed(&self.divs, self.per_div)
+    }
+
+    /// The line that is drawn for the trace: with `smooth` the curve
+    /// through the samples if there is one, straight from sample to sample
+    /// otherwise.
+    pub fn line(&self, smooth: bool) -> impl Iterator<Item = [f32; 2]> + '_ {
+        if smooth && !self.curve.is_empty() {
+            self.placed(&self.curve, self.per_div * self.curve_step as f32)
+        } else {
+            self.placed(&self.divs, self.per_div)
+        }
+    }
 }
 
 /// Splits raw capture data into one trace per channel.
@@ -188,6 +215,13 @@ pub struct ScreenInfo<'a> {
     /// Draw the curve through the samples where a trace has one, not
     /// straight lines from sample to sample.
     pub smooth: bool,
+    /// The traces of the captures before, as a picture of all the
+    /// divisions of the screen: see [`crate::retain`].
+    pub retained: Option<egui::TextureId>,
+    /// The last capture is in that picture, in a colour for how often its
+    /// places are passed: it is not drawn over it in the colour of its
+    /// channel.
+    pub retained_alone: bool,
     /// Text in the top left corner.
     pub caption: &'a str,
     /// Text in the top right corner.
@@ -428,36 +462,30 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAct
         );
     }
 
-    // Traces, clipped to the graticule.
+    // Traces, clipped to the graticule: those of the captures before under
+    // the one of the last.
     let trace_painter = painter.with_clip_rect(rect);
-    for trace in info.traces.iter().chain(info.math) {
+    if let Some(retained) = info.retained {
+        trace_painter.image(
+            retained,
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    let last = info.retained.is_none() || !info.retained_alone;
+    for trace in info.traces.iter().chain(info.math).filter(|_| last) {
         if trace.divs.len() < 2 {
             continue;
         }
         let color = color_of(trace.channel);
-        let line = |values: &[f32], per_div: f32| -> Vec<Pos2> {
-            values
-                .iter()
-                .enumerate()
-                .map(|(i, &div)| {
-                    pos2(
-                        rect.left() + (trace.start_div + i as f32 / per_div) * div_w,
-                        y_of(div),
-                    )
-                })
-                .collect()
-        };
-        let samples = line(&trace.divs, trace.per_div);
+        let on_screen = |[x, y]: [f32; 2]| pos2(rect.left() + x * div_w, y_of(y));
         if div_w / trace.per_div >= DOT_SPACING {
-            for &sample in &samples {
-                trace_painter.circle_filled(sample, 2.5, color);
+            for sample in trace.samples() {
+                trace_painter.circle_filled(on_screen(sample), 2.5, color);
             }
         }
-        let points = if info.smooth && !trace.curve.is_empty() {
-            line(&trace.curve, trace.per_div * trace.curve_step as f32)
-        } else {
-            samples
-        };
+        let points = trace.line(info.smooth).map(on_screen).collect();
         trace_painter.add(Shape::line(points, Stroke::new(1.5, color)));
     }
 

@@ -5,6 +5,7 @@ mod app;
 mod device;
 mod export;
 mod measure;
+mod retain;
 mod screen;
 mod settings;
 mod state;

@@ -49,9 +49,10 @@ There are keys for what is used most, as long as nothing is being typed in:
 | `Ctrl+S` | Save as CSV |
 | `Ctrl+P` | Save as PNG |
 
-The size of the window, the cursors, the capture rate and the folder of the
-last file saved are remembered for the next start, in `hanteker/gui.conf` where the settings
-of programs are kept: `~/.config` on Linux.
+The size of the window, the cursors, the capture rate, `Retain` with
+`Graded` and the folder of the last file saved are remembered for the next start, in
+`hanteker/gui.conf` where the settings of programs are kept: `~/.config` on
+Linux.
 
 At the slow time bases a capture takes long: the device fills all of its
 memory first, two and a half screens of it, and gives nothing before it is
@@ -73,6 +74,31 @@ on the curve between them is the one sin(x)/x interpolation gives, which is
 what the signal was if it had nothing at 125 MHz and above; with it off they
 are joined by straight lines. The measurements are taken from the samples
 either way.
+
+`Retain` keeps the traces of the captures before on the screen, under the
+one of the last: for a second, for five, or with `∞` until `Clear` is
+pressed. They fade as they get old, and where they pass often they are
+brighter than where they pass once. That shows an eye, how much an edge moves
+from one capture to the next, and what happens once in many captures. They
+are of one set of settings: a change of a scale, a position, the time base
+or the trigger starts anew, as do `Smooth` and `Math`. While the scope is
+stopped they stay as they are. It is for the `Time` view; the measurements
+and what `CSV` saves are of the last capture alone.
+
+With `Graded` the retained traces are in colours for how often they pass a
+place of the screen, not in those of their channels: violet where one did,
+over blue, green and yellow to red where most do. The last capture is one
+of them and is not drawn apart. Brightness alone can not tell what is rare
+from what is merely not the most frequent; the colours do, and the screen
+shows how the signal is spread. In a stream of bits the widths of pulse
+that are the usual ones stand out from the rare long ones, and an edge that
+moves shows where it mostly is. The scale is logarithmic, each step of
+colour as many times more, so that what happened once is still seen next
+to what happens every time. The legend in the header of the screen tells
+how many traces the red end stands for: 16 at least, so that a few captures
+are not called often. Traces that fade count for less as they do.
+
+![The PDM stream of the first picture with Graded: the edges of the short pulses warm, the rare low level in the middle violet](screenshots/graded.png)
 
 Below the screen are measurements taken from the captured samples: voltages,
 and frequency, period and duty cycle if the screen holds a whole period.

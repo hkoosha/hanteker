@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::device::CaptureRate;
+use crate::retain::Retain;
 
 /// Nothing of this is worth a complaint if it can not be read or written:
 /// the program then starts as if for the first time.
@@ -17,6 +18,9 @@ pub struct State {
     /// Where the last file was saved.
     pub export_dir: Option<PathBuf>,
     pub capture_rate: CaptureRate,
+    pub retain: Retain,
+    /// The retained traces in colours for how often they pass.
+    pub retain_graded: bool,
 }
 
 impl Default for State {
@@ -29,6 +33,8 @@ impl Default for State {
             cursors_level: [-1.0, 1.0],
             export_dir: None,
             capture_rate: CaptureRate::default(),
+            retain: Retain::default(),
+            retain_graded: false,
         }
     }
 }
@@ -60,6 +66,8 @@ impl State {
                 "capture_rate" => {
                     state.capture_rate = CaptureRate::from_name(value).unwrap_or(state.capture_rate)
                 }
+                "retain" => state.retain = Retain::from_name(value).unwrap_or(state.retain),
+                "retain_graded" => state.retain_graded = value == "true",
                 _ => {}
             }
         }
@@ -88,6 +96,8 @@ impl State {
             text += &format!("export_dir={}\n", dir);
         }
         text += &format!("capture_rate={}\n", self.capture_rate.name());
+        text += &format!("retain={}\n", self.retain.name());
+        text += &format!("retain_graded={}\n", self.retain_graded);
         text
     }
 
@@ -141,6 +151,8 @@ mod tests {
             cursors_level: [0.04, 2.0],
             export_dir: Some(PathBuf::from("/home/user/my captures=1")),
             capture_rate: CaptureRate::Fastest,
+            retain: Retain::Secs5,
+            retain_graded: true,
         };
         assert_eq!(State::from_text(&state.to_text()), state);
         assert_eq!(
@@ -152,7 +164,7 @@ mod tests {
     #[test]
     fn bad_text() {
         let state = State::from_text(
-            "window=0 100\ncursors_time=1 nan\nnonsense\nwhat=ever\ncapture_rate=warp\n",
+            "window=0 100\ncursors_time=1 nan\nnonsense\nwhat=ever\ncapture_rate=warp\nretain=a while\n",
         );
         assert_eq!(state, State::default());
     }

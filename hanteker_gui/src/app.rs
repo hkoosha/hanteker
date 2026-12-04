@@ -13,6 +13,7 @@ use crate::analysis::{self, Math, MathOp, SpectrumAverage, Volts};
 use crate::device::{Acquire, AcquireMode, CaptureRate, Command, DeviceHandle, Event, TestSignal};
 use crate::export::{self, Saved};
 use crate::measure;
+use crate::retain::{self, Retain, Retained};
 use crate::screen::{
     self, CHANNEL_COLORS, Graph, GraphLine, MATH_CHANNEL, Marker, ScreenInfo, Trace, Waveform,
 };
@@ -158,6 +159,23 @@ pub struct HantekerApp {
     cursors_level: [f32; 2],
     /// Draw a curve through the samples where they are far apart.
     smooth: bool,
+    /// How long the traces of past captures stay on the screen.
+    retain: Retain,
+    /// The retained traces in colours for how often they pass a place, not
+    /// in those of their channels.
+    retain_graded: bool,
+    retained: Retained,
+    /// How often the place passed most was passed, for the legend of the
+    /// graded picture: as of when the picture was made.
+    retained_most: f32,
+    /// What the retained traces are of: the settings they were captured at,
+    /// and how they were drawn. Captures of anything else do not belong
+    /// next to them.
+    retained_of: Option<(Settings, bool, MathOp)>,
+    /// The retained traces as the screen draws them, and whether they
+    /// changed since that was made.
+    retained_texture: Option<egui::TextureHandle>,
+    retained_changed: bool,
     view: View,
     math: MathOp,
     /// The channel the spectrum is of, or `MATH_CHANNEL`.
@@ -249,6 +267,13 @@ impl HantekerApp {
             cursors_level_on: state.cursors_level_on,
             cursors_level: state.cursors_level,
             smooth: true,
+            retain: state.retain,
+            retain_graded: state.retain_graded,
+            retained: Retained::default(),
+            retained_most: 0.0,
+            retained_of: None,
+            retained_texture: None,
+            retained_changed: false,
             view: View::Time,
             math: MathOp::Off,
             spectrum_of: 1,
@@ -317,6 +342,7 @@ impl HantekerApp {
                         self.settings.clone()
                     });
                     self.traces.clear();
+                    self.clear_retained();
                 }
                 Event::Firmware(patch) => self.patch = patch,
                 Event::Disconnected => {
@@ -407,6 +433,19 @@ impl HantekerApp {
                     self.traces =
                         screen::decode(&capture, samples_per_div(&self.settings.time_scale));
                     self.captures += 1;
+                    if self.retain != Retain::Off {
+                        self.keep_retained();
+                        let math = self.math_trace();
+                        self.retained.add(
+                            self.traces
+                                .iter()
+                                .chain(math.as_ref().map(|math| &math.trace)),
+                            self.smooth,
+                            self.retain,
+                            Instant::now(),
+                        );
+                        self.retained_changed = true;
+                    }
                     self.waiting = false;
                     self.capture_since = Instant::now();
                     self.rate_count += 1;
@@ -732,6 +771,8 @@ impl HantekerApp {
             cursors_level: self.cursors_level,
             export_dir: self.export_dir.clone(),
             capture_rate: self.capture_rate,
+            retain: self.retain,
+            retain_graded: self.retain_graded,
         }
     }
 
@@ -1253,7 +1294,60 @@ impl HantekerApp {
         );
     }
 
+    fn clear_retained(&mut self) {
+        if self.retained.captures() > 0 {
+            self.retained.clear();
+            self.retained_changed = true;
+        }
+    }
+
+    /// Keeps the retained traces only as long as they are of what is
+    /// captured now: at other settings the traces are elsewhere on the
+    /// screen, and mean something else.
+    fn keep_retained(&mut self) {
+        let same = self.retain != Retain::Off
+            && self
+                .retained_of
+                .as_ref()
+                .is_some_and(|(settings, smooth, math)| {
+                    *settings == self.settings && *smooth == self.smooth && *math == self.math
+                });
+        if !same {
+            self.clear_retained();
+            self.retained_of = (self.retain != Retain::Off)
+                .then(|| (self.settings.clone(), self.smooth, self.math));
+        }
+    }
+
+    /// The retained traces for the screen, made anew only if there is
+    /// another capture in them.
+    fn retained_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if self.retained.captures() == 0 {
+            self.retained_texture = None;
+            self.retained_changed = false;
+            return None;
+        }
+        let options = egui::TextureOptions::LINEAR;
+        if self.retained_changed || self.retained_texture.is_none() {
+            let image = self.retained.image(self.retain_graded);
+            self.retained_most = self.retained.most();
+            match &mut self.retained_texture {
+                Some(texture) => texture.set(image, options),
+                None => self.retained_texture = Some(ctx.load_texture("retained", image, options)),
+            }
+        }
+        self.retained_changed = false;
+        self.retained_texture.as_ref().map(|texture| texture.id())
+    }
+
     fn scope(&mut self, ui: &mut egui::Ui) {
+        self.keep_retained();
+        let retained = if self.view == View::Time {
+            self.retained_texture(ui.ctx())
+        } else {
+            None
+        };
+
         let settings = &self.settings;
 
         let mut caption = String::new();
@@ -1264,6 +1358,9 @@ impl HantekerApp {
             }
         }
         caption += &format!("H {}/div", pretty_unit(&settings.time_scale));
+        if self.retain != Retain::Off && self.view == View::Time {
+            caption += &format!("    {} retained", self.retained.captures());
+        }
 
         // A change of the time base makes the device start over.
         if self.capture_scale != settings.time_scale {
@@ -1341,6 +1438,8 @@ impl HantekerApp {
                         cursors_time: self.cursors_time_on.then_some(self.cursors_time),
                         cursors_level: self.cursors_level_on.then_some(self.cursors_level),
                         smooth: self.smooth,
+                        retained,
+                        retained_alone: self.retain_graded,
                         caption: &caption,
                         state: &state,
                         state_color,
@@ -1368,9 +1467,74 @@ impl HantekerApp {
             }
         }
 
+        if let Some(outer) = self.screen_rect
+            && retained.is_some()
+            && self.retain_graded
+        {
+            self.graded_legend(ui, outer, &caption);
+        }
+
         self.readout(ui, math.as_ref());
         self.cursor_readout(ui);
         self.analysis_row(ui, peak);
+    }
+
+    /// What the colours of the graded picture stand for, in the header of
+    /// the screen after its caption: so it is in a PNG of the screen too.
+    fn graded_legend(&self, ui: &mut egui::Ui, outer: egui::Rect, caption: &str) {
+        const BAR: egui::Vec2 = egui::vec2(72.0, 8.0);
+        const STEPS: usize = 24;
+
+        let font = egui::FontId::proportional(12.0);
+        let painter = ui.painter();
+        let width = |text: &str| {
+            painter
+                .layout_no_wrap(text.to_owned(), font.clone(), IDLE_COLOR)
+                .size()
+                .x
+        };
+        // The caption begins at the left edge of the graticule, 18 from
+        // that of the screen.
+        let mut x = outer.left() + 18.0 + width(caption) + 16.0;
+        let top = outer.top() + 5.0;
+        let start = x;
+        x = painter
+            .text(
+                egui::pos2(x, top),
+                egui::Align2::LEFT_TOP,
+                "1",
+                font.clone(),
+                IDLE_COLOR,
+            )
+            .right()
+            + 5.0;
+        let step = BAR.x / STEPS as f32;
+        for idx in 0..STEPS {
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(x + idx as f32 * step, top + 4.0),
+                    egui::vec2(step + 0.5, BAR.y),
+                ),
+                0.0,
+                retain::grade(idx as f32 / (STEPS - 1) as f32),
+            );
+        }
+        x += BAR.x + 5.0;
+        let most = retain::graded_most(self.retained_most);
+        let end = painter.text(
+            egui::pos2(x, top),
+            egui::Align2::LEFT_TOP,
+            format!("{most:.0}"),
+            font,
+            IDLE_COLOR,
+        );
+        let rect = egui::Rect::from_min_max(egui::pos2(start, top), end.max);
+        ui.interact(rect, ui.scope_id().with("graded"), egui::Sense::hover())
+            .on_hover_text(
+                "How many of the retained traces passed a place of the screen, from one \
+                 to the most that passed any. Each step of colour is as many times more: \
+                 what is rare shows next to what is not.",
+            );
     }
 
     /// How the samples of a channel, 1 or 2, become volts.
@@ -1692,6 +1856,40 @@ impl HantekerApp {
                     "Below 500 ns per division the samples are far apart. This draws the \
                      curve sin(x)/x interpolation puts through them, not straight lines.",
                 );
+                ui.separator();
+                if self.retain != Retain::Off && ui.button("Clear").clicked() {
+                    self.clear_retained();
+                }
+                if self.retain != Retain::Off
+                    && ui
+                        .checkbox(&mut self.retain_graded, "Graded")
+                        .on_hover_text(
+                            "Shows the retained traces in colours for how often they pass \
+                             a place, violet where one did to red where most do, in \
+                             place of the colours of the channels: which widths of a \
+                             pulse are the usual ones and which the rare, how far an \
+                             edge moves and where it mostly is.",
+                        )
+                        .changed()
+                {
+                    self.retained_changed = true;
+                }
+                egui::ComboBox::from_id_salt("retain")
+                    .selected_text(self.retain.label())
+                    .width(48.0)
+                    .show_ui(ui, |ui| {
+                        for retain in Retain::ALL {
+                            ui.selectable_value(&mut self.retain, retain, retain.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Keeps the traces of the captures before on the screen, for this long \
+                         or for good: brighter where they pass often. It shows an eye, and \
+                         what happens once in many captures. A change of the settings starts \
+                         it anew.",
+                    );
+                ui.label("Retain");
             });
         });
 
