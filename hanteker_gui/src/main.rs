@@ -22,8 +22,10 @@ fn main() -> eframe::Result {
             // the desktop entry named as its application, hanteker.desktop.
             .with_app_id("hanteker")
             .with_icon(icon)
-            .with_inner_size(state.window.unwrap_or([1180.0, 720.0]))
-            .with_min_inner_size([760.0, 480.0]),
+            .with_inner_size(state.window.unwrap_or([1280.0, 760.0]))
+            // Narrower, and the row of measurements under the screen, which
+            // is 850 points next to the 300 of the controls, loses its end.
+            .with_min_inner_size([1200.0, 560.0]),
         ..Default::default()
     };
 

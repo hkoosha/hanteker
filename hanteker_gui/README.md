@@ -85,8 +85,12 @@ scale of each channel.
 time. `XY` is channel 2 over channel 1. `Spectrum` is the levels of the
 frequencies in the capture of one trace, up to half the sample rate, in dB
 of one volt RMS: it is made of all 1200 samples of the capture with a Hann
-window, and the highest peak is marked and told below. The markers and the
-cursors are those of `Time` alone.
+window, and the highest peak is marked and told below. `Average` shows the
+mean of the spectra of the last 4, 16 or 64 captures in place of that of
+the last one: noise evens out, and so do the harmonics that are in one
+capture and not in the next, as those a square wave gets when its edges
+fall between two samples. The mean starts anew when it is of something
+else. The markers and the cursors are those of `Time` alone.
 
 ![The spectrum of the square wave, its peak marked](screenshots/spectrum.png)
 
