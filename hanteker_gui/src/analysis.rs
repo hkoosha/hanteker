@@ -5,6 +5,41 @@ use std::collections::VecDeque;
 
 use crate::screen::{MATH_CHANNEL, Trace};
 
+/// A signal no larger than this, in divisions around its mean, is taken for
+/// the noise of the input: two steps of a sample.
+const ALIAS_NOISE_DIVS: f32 = 0.08;
+/// Up to how much a sample of a signal that is not sampled too slowly has
+/// to do with the next one: the correlation of the two. A sine of a sixth
+/// of the sample rate has this much, a slower one more.
+const ALIAS_CORRELATION: f32 = 0.5;
+
+/// Whether samples look like those of a signal that is too fast for the
+/// rate they were taken at: each has little to do with the one beside it,
+/// and they are more than noise.
+///
+/// The device takes every so-manieth sample for a slow time base and does
+/// not filter before. What the signal has above half of the sample rate
+/// comes out as something slower then, at any frequency below that half. A
+/// stream of bits far faster than the samples is a band from its low level
+/// to its high one, and its spectrum is flat. That can not be told for
+/// sure from the samples: a signal a little below half of the sample rate
+/// looks the same, and is not drawn well either.
+pub fn looks_aliased(samples: &[f32]) -> bool {
+    if samples.len() < 2 {
+        return false;
+    }
+    let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+    let power: f32 = samples.iter().map(|v| (v - mean) * (v - mean)).sum();
+    if (power / samples.len() as f32).sqrt() < ALIAS_NOISE_DIVS {
+        return false;
+    }
+    let beside: f32 = samples
+        .windows(2)
+        .map(|pair| (pair[0] - mean) * (pair[1] - mean))
+        .sum();
+    beside / power < ALIAS_CORRELATION
+}
+
 /// What the math trace is made of the two channels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MathOp {
@@ -368,6 +403,42 @@ mod tests {
         assert_eq!(average.count(), 1);
         average.clear();
         assert!(average.spectrum().is_none());
+    }
+
+    #[test]
+    fn aliased() {
+        let sine = |period: f32, amplitude: f32| -> Vec<f32> {
+            (0..1200)
+                .map(|i| amplitude * (i as f32 * std::f32::consts::TAU / period).sin())
+                .collect()
+        };
+        // Bits far faster than the samples: each sample is of another bit.
+        let bits: Vec<f32> = (0..1200u32)
+            .map(|i| {
+                if i.wrapping_mul(2654435761) >> 31 == 0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        assert!(looks_aliased(&bits));
+        // Three samples a period, and two.
+        assert!(looks_aliased(&sine(3.0, 2.0)));
+        assert!(looks_aliased(&sine(2.1, 2.0)));
+
+        assert!(!looks_aliased(&sine(80.0, 2.0)));
+        assert!(!looks_aliased(&sine(8.0, 2.0)));
+        // A square of 100 samples, with its edges.
+        let square: Vec<f32> = (0..1200)
+            .map(|i| if i / 50 % 2 == 0 { -1.5 } else { 1.5 })
+            .collect();
+        assert!(!looks_aliased(&square));
+        // The noise of an input with nothing on it: a step up, a step down.
+        let noise: Vec<f32> = bits.iter().map(|bit| bit * 0.02).collect();
+        assert!(!looks_aliased(&noise));
+        assert!(!looks_aliased(&[0.0; 1200]));
+        assert!(!looks_aliased(&[]));
     }
 
     #[test]

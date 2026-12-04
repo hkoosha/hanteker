@@ -7,7 +7,9 @@ use eframe::egui::{self, Color32, RichText};
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::{AWG_MAX_LEVEL, DmmReading, FirmwarePatch};
+use hanteker_lib::models::hantek2d42::{
+    AWG_MAX_LEVEL, BANDWIDTH_LIMITED_HZ, DmmReading, FirmwarePatch, model_bandwidth_hz,
+};
 
 use crate::analysis::{self, Math, MathOp, SpectrumAverage, Volts};
 use crate::device::{Acquire, AcquireMode, CaptureRate, Command, DeviceHandle, Event, TestSignal};
@@ -85,6 +87,22 @@ enum Link {
     Connected(String),
 }
 
+/// What is shown may be of a signal too fast for the sample rate.
+struct Aliasing {
+    /// Half of the sample rate.
+    nyquist_hz: f64,
+    /// What the input lets through.
+    bandwidth_hz: f64,
+    /// One of the last captures looked like it: see
+    /// [`analysis::looks_aliased`].
+    likely: bool,
+}
+
+/// For how many captures after one that looked aliased the screen goes on
+/// saying so. Not every capture of such a signal looks like it, and what
+/// the screen says is not to change with each.
+const ALIASED_CAPTURES: u8 = 16;
+
 pub struct HantekerApp {
     device: DeviceHandle,
     link: Link,
@@ -102,6 +120,9 @@ pub struct HantekerApp {
     /// Whether the device has a generator, if it tells. One that has none
     /// puts out a square instead, the test signal.
     has_generator: Option<bool>,
+    /// How many captures more are taken for aliased: see
+    /// [`ALIASED_CAPTURES`].
+    aliased_lately: u8,
     /// What the firmware of the device can do beyond the stock one.
     patch: Option<FirmwarePatch>,
     capture_rate: CaptureRate,
@@ -247,6 +268,7 @@ impl HantekerApp {
             awg_applied: None,
             awg_output: None,
             has_generator: None,
+            aliased_lately: 0,
             patch: None,
             capture_rate: state.capture_rate,
             sent_capture_rate: None,
@@ -433,6 +455,15 @@ impl HantekerApp {
                     self.traces =
                         screen::decode(&capture, samples_per_div(&self.settings.time_scale));
                     self.captures += 1;
+                    self.aliased_lately = if self
+                        .traces
+                        .iter()
+                        .any(|trace| analysis::looks_aliased(&trace.whole))
+                    {
+                        ALIASED_CAPTURES
+                    } else {
+                        self.aliased_lately.saturating_sub(1)
+                    };
                     if self.retain != Retain::Off {
                         self.keep_retained();
                         let math = self.math_trace();
@@ -1365,6 +1396,7 @@ impl HantekerApp {
         // A change of the time base makes the device start over.
         if self.capture_scale != settings.time_scale {
             self.capture_scale = settings.time_scale.clone();
+            self.aliased_lately = 0;
             self.capture_since = Instant::now();
         }
         let (state, state_color) = match (&self.link, self.mode, self.waiting) {
@@ -1467,16 +1499,53 @@ impl HantekerApp {
             }
         }
 
-        if let Some(outer) = self.screen_rect
-            && retained.is_some()
-            && self.retain_graded
-        {
-            self.graded_legend(ui, outer, &caption);
+        if let Some(outer) = self.screen_rect {
+            self.aliasing_badge(ui, outer, &state);
+            if retained.is_some() && self.retain_graded {
+                self.graded_legend(ui, outer, &caption);
+            }
         }
 
         self.readout(ui, math.as_ref());
         self.cursor_readout(ui);
         self.analysis_row(ui, peak);
+    }
+
+    /// Whether what is shown may be of a signal too fast for the rate it
+    /// was sampled at, which the device does not keep out: see
+    /// [`model_bandwidth_hz`].
+    fn aliasing(&self) -> Option<Aliasing> {
+        let model_hz = match &self.link {
+            Link::Connected(info) => model_bandwidth_hz(info),
+            _ => model_bandwidth_hz(""),
+        };
+        let time_scale = self.settings.time_scale.secs_per_div();
+        let mut found: Option<Aliasing> = None;
+        for trace in &self.traces {
+            let Some(channel) = self.settings.channels.get(trace.channel.wrapping_sub(1)) else {
+                continue;
+            };
+            let aliasing = Aliasing {
+                nyquist_hz: trace.per_div as f64 / time_scale / 2.0,
+                bandwidth_hz: if channel.bw_limit {
+                    BANDWIDTH_LIMITED_HZ
+                } else {
+                    model_hz
+                },
+                likely: self.aliased_lately > 0,
+            };
+            if aliasing.nyquist_hz >= aliasing.bandwidth_hz {
+                continue;
+            }
+            // Of the channels shown, the one that lets the most through.
+            let worse = found
+                .as_ref()
+                .is_none_or(|found| aliasing.bandwidth_hz > found.bandwidth_hz);
+            if worse {
+                found = Some(aliasing);
+            }
+        }
+        found
     }
 
     /// What the colours of the graded picture stand for, in the header of
@@ -1535,6 +1604,82 @@ impl HantekerApp {
                  to the most that passed any. Each step of colour is as many times more: \
                  what is rare shows next to what is not.",
             );
+    }
+
+    /// Says in the header of the screen, left of the state, at what rate
+    /// the device samples, dim, and as a warning instead that what is shown
+    /// is aliased if a capture looks like it. That it only can be is so at
+    /// most time bases and is no news: pointing at the rate tells it.
+    fn aliasing_badge(&self, ui: &mut egui::Ui, outer: egui::Rect, state: &str) {
+        // A screen less wide has no room for all of it beside the caption.
+        const WIDE: f32 = 900.0;
+
+        let Some(trace) = self.traces.first() else {
+            return;
+        };
+        let rate_hz = trace.per_div as f64 / self.settings.time_scale.secs_per_div();
+        let rate = format_si(rate_hz, "Sa/s");
+        let aliasing = self.aliasing();
+        let (text, color) = match &aliasing {
+            Some(aliasing) if aliasing.likely => {
+                let text = if outer.width() >= WIDE {
+                    format!(
+                        "Aliasing likely: Fs/2 {} < {} input",
+                        format_si(aliasing.nyquist_hz, "Hz"),
+                        format_si(aliasing.bandwidth_hz, "Hz")
+                    )
+                } else {
+                    "Aliasing likely".to_owned()
+                };
+                (text, WARN_COLOR)
+            }
+            _ => (rate.clone(), IDLE_COLOR),
+        };
+        let font = egui::FontId::proportional(12.0);
+        let painter = ui.painter();
+        // Room for the widest of the states, so that this does not move
+        // when the state goes from RUN to WAIT and back.
+        let state_width = [state, "OFFLINE", "STOP", "WAIT", "RUN"]
+            .into_iter()
+            .map(|state| {
+                painter
+                    .layout_no_wrap(state.to_owned(), font.clone(), color)
+                    .size()
+                    .x
+            })
+            .fold(0.0, f32::max);
+        // The state is at the right end of the header, 18 from the edge.
+        let at = egui::pos2(outer.right() - 18.0 - state_width - 16.0, outer.top() + 5.0);
+        let rect = painter.text(at, egui::Align2::RIGHT_TOP, text, font, color);
+        let hover = match &aliasing {
+            Some(aliasing) => {
+                let nyquist = format_si(aliasing.nyquist_hz, "Hz");
+                let seen = if aliasing.likely {
+                    "The samples of a capture had little to do with each other: it looks \
+                     like a signal at or above that frequency."
+                } else {
+                    "The last captures do not look like it."
+                };
+                format!(
+                    "The device samples at {rate} at this time base and does not \
+                     filter before: what the signal has above half of that, {nyquist}, \
+                     would show as something slower, in the trace and in the spectrum. \
+                     The input lets through up to {}.\n\n{seen}\n\nA faster time base \
+                     samples faster. With `Bandwidth Limit` the input ends at {}. For \
+                     what is far below, like the audio in a stream of bits, a low-pass \
+                     filter before the probe is what helps.",
+                    format_si(aliasing.bandwidth_hz, "Hz"),
+                    format_si(BANDWIDTH_LIMITED_HZ, "Hz"),
+                )
+            }
+            None => format!(
+                "The device samples at {rate} at this time base. Half of that, {}, is \
+                 not below what the input lets through: nothing can be aliased.",
+                format_si(rate_hz / 2.0, "Hz"),
+            ),
+        };
+        ui.interact(rect, ui.scope_id().with("aliasing"), egui::Sense::hover())
+            .on_hover_text(hover);
     }
 
     /// How the samples of a channel, 1 or 2, become volts.
