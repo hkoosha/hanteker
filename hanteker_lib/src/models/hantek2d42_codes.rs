@@ -62,6 +62,13 @@ pub(crate) const SCOPE_AUTO_SETTING: u8 = 0x13;
 /// Read command: all of the scope settings.
 pub(crate) const SCOPE_READ_SETTINGS: u8 = 0x15;
 /// Read command: next packet of capture data.
+///
+/// The device keeps the position it is at and puts it back to the start
+/// when it has sent the last packet. It is never to be asked for fewer
+/// bytes than the position is at, nor for none: it then copies up to 255
+/// bytes to its reply buffer of 64 and so over its own settings, the limits
+/// of the trigger and cursor menus among them, and saves them like that.
+/// Nor for more than 6144, which is what its buffer for the capture holds.
 pub(crate) const SCOPE_START_RECV: u8 = 0x16;
 /// Read command: all of the sample memory, about 3072 samples a channel at
 /// 1 us per division, one channel after the other, in packets of 64 bytes
@@ -176,6 +183,36 @@ pub(crate) const SCREEN_REPLY_HAS_AWG: u8 = 0x03;
 /// Read command: the serial number, 32 bytes of text filled up with zeros,
 /// and a few bytes after them that mean nothing.
 pub(crate) const SCREEN_READ_SERIAL: u8 = 0x09;
+
+// What follows is not of Hantek's firmware but of the patch for it that is
+// in `firmware/` of this repository: `firmware/README.md` tells all of it.
+
+/// Read command of the patch: its version and a bit for each thing it can
+/// do. The stock firmware does not know the command and sends its last
+/// reply once more.
+pub(crate) const SCREEN_READ_PATCH: u8 = 0x50;
+/// The patch sends a whole capture for one request that has
+/// [`SCOPE_CAPTURE_IN_ONE`] as its last byte.
+pub(crate) const PATCH_CAPTURE_IN_ONE: u8 = 0x01;
+/// With the patch the read of the sample memory works.
+pub(crate) const PATCH_MEMORY_READ: u8 = 0x02;
+/// The patch knows [`SCREEN_READ_RESTART`].
+pub(crate) const PATCH_RESTART_TIMING: u8 = 0x04;
+/// The patch asks the FPGA of the device again where it did not answer: a
+/// capture that is all 255, one in two hundred, is not sent any more.
+pub(crate) const PATCH_REREAD: u8 = 0x08;
+/// Read command of the patch: how the device pulses the relays of its
+/// inputs when it starts the scope again after a capture was read. The
+/// reply has the length of the pulse and of the waiting after it, in ms,
+/// and flags. With [`RESTART_SET`] as the fourth value the first three are
+/// taken over before: pulse, waiting, flags. A pulse or a waiting of 0 gives
+/// the timing of the stock firmware.
+pub(crate) const SCREEN_READ_RESTART: u8 = 0x51;
+pub(crate) const RESTART_SET: u8 = 0x5a;
+/// Flag of the timing: no pulse for a channel that is off.
+pub(crate) const RESTART_SKIP_OFF: u8 = 0x01;
+/// The last byte of the command that reads a capture, for the patch.
+pub(crate) const SCOPE_CAPTURE_IN_ONE: u8 = 0x01;
 
 pub(crate) const SCREEN_VAL_SCOPE: u8 = 0x00;
 pub(crate) const SCREEN_VAL_DMM: u8 = 0x01;

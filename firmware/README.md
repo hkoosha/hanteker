@@ -468,4 +468,5 @@ since the device was turned on.
   with 0, do exactly. The patch makes them where the stock code does.
 - A stock request for more than the capture buffer holds is not kept from
   the stock code, which then writes behind the buffer.
-- `hanteker_lib` does not use any of this yet.
+- `hanteker_lib` asks for the patch, reads captures in one go and sets the
+  timing of the restart. It does not read the sample memory.

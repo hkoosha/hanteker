@@ -21,6 +21,15 @@ fast. `Stop` unlocks it, and leaves the scope running or stopped as it was
 before. `Single` takes one capture and leaves the scope stopped with it, and
 so does `Run` if the trigger mode is `Single`.
 
+The device has four or five captures in a second, whatever is done here: so
+long it takes to start again after each. With the firmware patch of
+[`firmware`](../firmware/README.md) it can be told to be quicker about it,
+and there is a `Capture rate` among the horizontal controls then: `Stock`
+as without the patch, `Fast` for about 25 captures in a second and `Fastest`
+for about 35. The shorter timings were tried on one device, a 2C72. If the
+traces are not where they are with `Stock`, or the device clicks while it
+captures, go back to `Stock`. The device is told so only while `Run` is on.
+
 ![The multimeter: a reading with minimum, maximum and average](screenshots/multimeter.png)
 
 The device is unlocked when the program ends, also if it is ended with a
@@ -40,8 +49,8 @@ There are keys for what is used most, as long as nothing is being typed in:
 | `Ctrl+S` | Save as CSV |
 | `Ctrl+P` | Save as PNG |
 
-The size of the window, the cursors and the folder of the last file saved
-are remembered for the next start, in `hanteker/gui.conf` where the settings
+The size of the window, the cursors, the capture rate and the folder of the
+last file saved are remembered for the next start, in `hanteker/gui.conf` where the settings
 of programs are kept: `~/.config` on Linux.
 
 At the slow time bases a capture takes long: the device fills all of its

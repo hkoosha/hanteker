@@ -7,10 +7,10 @@ use eframe::egui::{self, Color32, RichText};
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::{AWG_MAX_LEVEL, DmmReading};
+use hanteker_lib::models::hantek2d42::{AWG_MAX_LEVEL, DmmReading, FirmwarePatch};
 
 use crate::analysis::{self, Math, MathOp, Volts};
-use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event, TestSignal};
+use crate::device::{Acquire, AcquireMode, CaptureRate, Command, DeviceHandle, Event, TestSignal};
 use crate::export::{self, Saved};
 use crate::measure;
 use crate::screen::{
@@ -101,6 +101,11 @@ pub struct HantekerApp {
     /// Whether the device has a generator, if it tells. One that has none
     /// puts out a square instead, the test signal.
     has_generator: Option<bool>,
+    /// What the firmware of the device can do beyond the stock one.
+    patch: Option<FirmwarePatch>,
+    capture_rate: CaptureRate,
+    /// What the worker was told of it.
+    sent_capture_rate: Option<CaptureRate>,
     test_signal: TestSignal,
     /// What the device has been told so far, once it has told what it is set
     /// to: nothing is sent before.
@@ -214,6 +219,9 @@ impl HantekerApp {
             awg_applied: None,
             awg_output: None,
             has_generator: None,
+            patch: None,
+            capture_rate: state.capture_rate,
+            sent_capture_rate: None,
             test_signal: TestSignal {
                 frequency_hz: 1000,
                 duty: 50,
@@ -296,11 +304,13 @@ impl HantekerApp {
                     });
                     self.traces.clear();
                 }
+                Event::Firmware(patch) => self.patch = patch,
                 Event::Disconnected => {
                     self.link = Link::Disconnected;
                     // What this device did not have the next one may.
                     self.unavailable.clear();
                     self.has_generator = None;
+                    self.patch = None;
                     self.auto_setting = false;
                     self.mode = AcquireMode::Stop;
                     self.sent_acquire = None;
@@ -495,6 +505,11 @@ impl HantekerApp {
         // With the trigger mode Single the device stops after a capture, but
         // reading that capture starts it again: left to itself, Run would
         // go on and on. It is to end after the one capture then.
+        if self.sent_capture_rate != Some(self.capture_rate) {
+            self.device.send(Command::Rate(self.capture_rate));
+            self.sent_capture_rate = Some(self.capture_rate);
+        }
+
         let single = self.settings.trigger_mode == TriggerMode::Single;
         let acquire = Acquire {
             mode: match self.mode {
@@ -703,6 +718,7 @@ impl HantekerApp {
             cursors_level_on: self.cursors_level_on,
             cursors_level: self.cursors_level,
             export_dir: self.export_dir.clone(),
+            capture_rate: self.capture_rate,
         }
     }
 
@@ -965,6 +981,9 @@ impl HantekerApp {
     }
 
     fn horizontal_controls(&mut self, ui: &mut egui::Ui) {
+        // Only a patched firmware lets it be chosen.
+        let can_set_rate = self.connected() && self.patch.is_some_and(|patch| patch.restart_timing);
+        let capture_rate = &mut self.capture_rate;
         let settings = &mut self.settings;
         section(ui, "Horizontal", None, true, |ui| {
             grid(ui, "horizontal", |ui| {
@@ -986,6 +1005,21 @@ impl HantekerApp {
                         .suffix(" div"),
                 );
                 ui.end_row();
+
+                if can_set_rate {
+                    ui.label("Capture rate").on_hover_text(CAPTURE_RATE_HINT);
+                    egui::ComboBox::from_id_salt("capture_rate")
+                        .width(110.0)
+                        .selected_text(capture_rate_label(*capture_rate))
+                        .show_ui(ui, |ui| {
+                            for rate in CaptureRate::ALL {
+                                ui.selectable_value(capture_rate, rate, capture_rate_label(rate));
+                            }
+                        })
+                        .response
+                        .on_hover_text(CAPTURE_RATE_HINT);
+                    ui.end_row();
+                }
             });
         });
     }
@@ -1816,6 +1850,20 @@ impl eframe::App for HantekerApp {
 }
 
 // ------------------------------------------------------------------ helpers
+
+const CAPTURE_RATE_HINT: &str = "After every capture that is read the device sets its inputs \
+     anew, with a pulse on their relays. The stock firmware takes 100 ms a channel for that, \
+     which is four or five captures in a second. Fast takes 10 ms of pulse and 10 ms of \
+     waiting, Fastest 5 and 5, and both leave out a channel that is off. If the traces are \
+     not where they are with Stock, or the device clicks while it captures, go back to Stock.";
+
+fn capture_rate_label(rate: CaptureRate) -> &'static str {
+    match rate {
+        CaptureRate::Stock => "Stock",
+        CaptureRate::Fast => "Fast",
+        CaptureRate::Fastest => "Fastest",
+    }
+}
 
 fn dmm_mode_label(mode: DmmMode) -> &'static str {
     match mode {

@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::device::CaptureRate;
+
 /// Nothing of this is worth a complaint if it can not be read or written:
 /// the program then starts as if for the first time.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +16,7 @@ pub struct State {
     pub cursors_level: [f32; 2],
     /// Where the last file was saved.
     pub export_dir: Option<PathBuf>,
+    pub capture_rate: CaptureRate,
 }
 
 impl Default for State {
@@ -25,6 +28,7 @@ impl Default for State {
             cursors_level_on: false,
             cursors_level: [-1.0, 1.0],
             export_dir: None,
+            capture_rate: CaptureRate::default(),
         }
     }
 }
@@ -53,6 +57,9 @@ impl State {
                 "cursors_level_on" => state.cursors_level_on = value == "true",
                 "cursors_level" => state.cursors_level = pair(value).unwrap_or(state.cursors_level),
                 "export_dir" if !value.is_empty() => state.export_dir = Some(PathBuf::from(value)),
+                "capture_rate" => {
+                    state.capture_rate = CaptureRate::from_name(value).unwrap_or(state.capture_rate)
+                }
                 _ => {}
             }
         }
@@ -80,6 +87,7 @@ impl State {
         {
             text += &format!("export_dir={}\n", dir);
         }
+        text += &format!("capture_rate={}\n", self.capture_rate.name());
         text
     }
 
@@ -132,6 +140,7 @@ mod tests {
             cursors_level_on: false,
             cursors_level: [0.04, 2.0],
             export_dir: Some(PathBuf::from("/home/user/my captures=1")),
+            capture_rate: CaptureRate::Fastest,
         };
         assert_eq!(State::from_text(&state.to_text()), state);
         assert_eq!(
@@ -142,7 +151,9 @@ mod tests {
 
     #[test]
     fn bad_text() {
-        let state = State::from_text("window=0 100\ncursors_time=1 nan\nnonsense\nwhat=ever\n");
+        let state = State::from_text(
+            "window=0 100\ncursors_time=1 nan\nnonsense\nwhat=ever\ncapture_rate=warp\n",
+        );
         assert_eq!(state, State::default());
     }
 }
