@@ -12,7 +12,7 @@ for Linux, Mac and Windows: scope, multimeter and generator, over USB.
     cargo run --release -p hanteker_gui
     cargo run --release -p hanteker_cli -- --help
 
-It needs Rust 1.88 or newer.
+It needs Rust 1.96 or newer.
 
 On Linux the device is for root only unless a udev rule says otherwise, for
 one in `/etc/udev/rules.d/50-hantek.rules`:
