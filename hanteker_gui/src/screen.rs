@@ -165,7 +165,10 @@ pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
                 .collect();
             // In samples, the edges of the screen need not be on one.
             let centre = (divs.len() / 2) as f32;
-            let left = (centre - H_DIVS / 2.0 * per_div).max(0.0);
+            // Fewer samples than the screen holds still have their middle
+            // in its middle.
+            let edge = centre - H_DIVS / 2.0 * per_div;
+            let left = edge.max(0.0);
             let right = centre + H_DIVS / 2.0 * per_div;
             let first = left.floor() as usize;
             let end = (right.ceil() as usize + 1).min(divs.len());
@@ -181,7 +184,7 @@ pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
                 curve_step,
                 divs: divs[first..end].to_vec(),
                 per_div,
-                start_div: (first as f32 - left) / per_div,
+                start_div: (first as f32 - edge) / per_div,
                 whole: divs,
             }
         })
@@ -841,6 +844,18 @@ pub fn show_graph(ui: &mut egui::Ui, size: egui::Vec2, info: &Graph) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_short() {
+        // Half a screen of samples, in the middle of it.
+        let capture = Capture {
+            channels: vec![1],
+            data: vec![128; 600],
+        };
+        let trace = &decode(&capture, 100.0)[0];
+        assert_eq!(trace.divs.len(), 600);
+        assert_eq!(trace.start_div, 3.0);
+    }
 
     fn capture(channels: Vec<usize>) -> Capture {
         let samples = 1200 * channels.len();

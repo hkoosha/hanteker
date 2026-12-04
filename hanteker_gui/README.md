@@ -18,8 +18,9 @@ switched to that: its reading is shown with minimum, maximum and average.
 While it runs the device is locked, its keys and its screen are off. It then
 has nothing to do but to answer, and sends captures about a hundred times as
 fast. `Stop` unlocks it, and leaves the scope running or stopped as it was
-before; so does an error that stops it. `Single` takes one capture and leaves the scope stopped with it, and
-so does `Run` if the trigger mode is `Single`.
+before; so does an error that stops it. `Single` takes one capture and
+leaves the scope stopped with it, and so does `Run` if the trigger mode is
+`Single`. While a single capture is waited for, `Stop` ends that.
 
 The device has four or five captures in a second, whatever is done here: so
 long it takes to start again after each. With the firmware patch of
@@ -61,7 +62,7 @@ second. The screen tells how far the capture is.
 
 `Auto` lets the device find settings that show the signal, as its own Auto
 key does. It takes the device about a quarter of a minute, in which it
-answers nothing.
+answers nothing. It is there while `Run` is not.
 
 The markers on the edges of the screen can be dragged: channel positions on
 the left, the trigger level on the right, the trigger point on top. A double

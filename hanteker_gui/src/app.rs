@@ -11,7 +11,7 @@ use hanteker_lib::models::hantek2d42::{
     AWG_MAX_LEVEL, BANDWIDTH_LIMITED_HZ, DmmReading, FirmwarePatch, model_bandwidth_hz,
 };
 
-use crate::analysis::{self, Math, MathOp, SpectrumAverage, Volts};
+use crate::analysis::{self, Math, MathOp, Spectrum, SpectrumAverage, Volts};
 use crate::device::{Acquire, AcquireMode, CaptureRate, Command, DeviceHandle, Event, TestSignal};
 use crate::export::{self, Saved};
 use crate::measure;
@@ -218,6 +218,10 @@ pub struct HantekerApp {
     /// what it was made of: the channel, its volts to the division, and the
     /// math trace if it was that.
     spectrum_averaged: Option<(u64, SpectrumOf)>,
+    /// The spectrum of one capture, kept for as long as it is drawn: the
+    /// capture by `captures`, what it was made of, the seconds per division
+    /// as bits.
+    spectrum_single: Option<((u64, SpectrumOf, u64), Spectrum)>,
     /// How many captures have come.
     captures: u64,
 
@@ -315,6 +319,7 @@ impl HantekerApp {
             spectrum_captures: 1,
             spectrum_average: SpectrumAverage::default(),
             spectrum_averaged: None,
+            spectrum_single: None,
             captures: 0,
             error: None,
             notice: None,
@@ -666,7 +671,9 @@ impl HantekerApp {
             // Run captures with the scope and reads the multimeter.
             let scope = self.settings.function == DeviceFunction::Scope;
             ui.add_enabled_ui(self.can_acquire(), |ui| {
-                let running = self.mode == AcquireMode::Run;
+                // Also while a single capture is waited for: it can take
+                // minutes at the slow time bases.
+                let running = self.mode != AcquireMode::Stop;
                 let label = if running { "Stop" } else { "Run" };
                 if ui
                     .add(
@@ -687,10 +694,10 @@ impl HantekerApp {
                     self.single();
                 }
                 if ui
-                    .add_enabled(scope, egui::Button::new("Auto"))
+                    .add_enabled(self.can_auto(), egui::Button::new("Auto"))
                     .on_hover_text(
                         "Lets the device find settings that show the signal, as its Auto key \
-                         does. It takes about a quarter of a minute. A",
+                         does. It takes about a quarter of a minute. Not while it runs. A",
                     )
                     .clicked()
                 {
@@ -745,7 +752,15 @@ impl HantekerApp {
 
     fn can_single(&self) -> bool {
         self.can_acquire()
-            && self.mode != AcquireMode::Run
+            && self.mode == AcquireMode::Stop
+            && self.settings.function == DeviceFunction::Scope
+    }
+
+    /// Not while capturing: it is not known what the device does with Auto
+    /// while it is locked.
+    fn can_auto(&self) -> bool {
+        self.can_acquire()
+            && self.mode == AcquireMode::Stop
             && self.settings.function == DeviceFunction::Scope
     }
 
@@ -754,7 +769,7 @@ impl HantekerApp {
     }
 
     fn toggle_run(&mut self) {
-        self.mode = if self.mode == AcquireMode::Run {
+        self.mode = if self.mode != AcquireMode::Stop {
             AcquireMode::Stop
         } else {
             AcquireMode::Run
@@ -863,7 +878,7 @@ impl HantekerApp {
         if pressed(plain, egui::Key::S) && self.can_single() {
             self.single();
         }
-        if pressed(plain, egui::Key::A) && self.can_acquire() && scope {
+        if pressed(plain, egui::Key::A) && self.can_auto() {
             self.auto_set();
         }
         if !scope || self.auto_setting {
@@ -1002,11 +1017,6 @@ impl HantekerApp {
                     ui.end_row();
                 });
             });
-            ui.add_space(4.0);
-            ui.weak(
-                "The square at the output of the device. 1 kHz, half of it high, when it is \
-                 switched on.",
-            );
         });
         signal.frequency_hz = signal.frequency_hz.clamp(1, max);
         signal.duty = signal.duty.min(100);
@@ -1370,8 +1380,10 @@ impl HantekerApp {
         }
         let options = egui::TextureOptions::LINEAR;
         if self.retained_changed || self.retained_texture.is_none() {
-            let image = self.retained.image(self.retain_graded);
-            self.retained_most = self.retained.most();
+            // Once: it goes over the whole picture.
+            let most = self.retain_graded.then(|| self.retained.most());
+            let image = self.retained.image(most);
+            self.retained_most = most.unwrap_or(0.0);
             match &mut self.retained_texture {
                 Some(texture) => texture.set(image, options),
                 None => self.retained_texture = Some(ctx.load_texture("retained", image, options)),
@@ -1780,6 +1792,7 @@ impl HantekerApp {
         // Out of `self` while `source` has the traces of it.
         let mut average = std::mem::take(&mut self.spectrum_average);
         let mut averaged = self.spectrum_averaged;
+        let mut single = self.spectrum_single.take();
 
         // Of what there is, if what was chosen is not there.
         let source = if self.spectrum_of == MATH_CHANNEL {
@@ -1801,7 +1814,19 @@ impl HantekerApp {
         let spectrum = if self.spectrum_captures <= 1 {
             average.clear();
             averaged = None;
-            source.and_then(of_capture)
+            // Worked out once for a capture, not each time it is drawn.
+            source.and_then(|source| {
+                let made_of = (source.0.channel, source.1.to_bits(), self.math);
+                let key = (self.captures, made_of, time_scale.to_bits());
+                if let Some((kept, spectrum)) = &single
+                    && *kept == key
+                {
+                    return Some(spectrum.clone());
+                }
+                let spectrum = of_capture(source)?;
+                single = Some((key, spectrum.clone()));
+                Some(spectrum)
+            })
         } else if let Some(source) = source {
             // Each capture goes into the mean once, however often it is
             // drawn. The mean is of one thing and of captures that followed
@@ -1896,6 +1921,7 @@ impl HantekerApp {
 
         self.spectrum_average = average;
         self.spectrum_averaged = averaged;
+        self.spectrum_single = single;
 
         // Told as the measurements are, three times a second: the mark on
         // the graph stays with the line drawn.

@@ -143,6 +143,7 @@ pub fn math(op: MathOp, traces: [(&Trace, Volts); 2]) -> Option<Math> {
     })
 }
 
+#[derive(Clone)]
 pub struct Spectrum {
     /// The level at each frequency, from zero up in steps of `step` Hz: in
     /// dB of the RMS value of a sine of that frequency, 0 dB being 1.

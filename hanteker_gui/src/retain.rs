@@ -199,10 +199,9 @@ impl Retained {
     /// The picture, to be laid over the graticule: clear where no trace
     /// passed. Each trace in the colour of its channel, brighter where
     /// traces pass often, or `graded`: all of them together, in a colour for
-    /// how often they pass, see [`grade`].
-    pub fn image(&self, graded: bool) -> ColorImage {
-        if graded {
-            let most = self.most();
+    /// how often they pass, see [`grade`], with `most` from [`Self::most`].
+    pub fn image(&self, graded: Option<f32>) -> ColorImage {
+        if let Some(most) = graded {
             let pixels = (0..WIDTH * HEIGHT)
                 .map(|cell| {
                     let weight = self.passes(cell);
@@ -437,8 +436,8 @@ mod tests {
         assert_eq!(weight(&retained, 0, 3.5, -0.005), 1.0);
         assert_eq!(retained.layers[1].iter().sum::<f32>(), 0.0);
         assert_eq!(retained.layers[2].iter().sum::<f32>(), 0.0);
-        retained.image(false);
-        retained.image(true);
+        retained.image(None);
+        retained.image(Some(retained.most()));
     }
 
     #[test]
@@ -456,7 +455,7 @@ mod tests {
             retained.add([&often], false, Retain::Forever, now);
         }
         assert_eq!(retained.most(), 1000.0);
-        let image = retained.image(true);
+        let image = retained.image(Some(retained.most()));
         let at = |y_div: f32| {
             let row = ((V_DIVS / 2.0 - y_div) * CELLS_PER_DIV as f32) as usize;
             image.pixels()[row * WIDTH + 6 * CELLS_PER_DIV]
@@ -485,7 +484,7 @@ mod tests {
         for _ in 0..100 {
             retained.add([&often], false, Retain::Forever, now);
         }
-        let image = retained.image(false);
+        let image = retained.image(None);
         assert_eq!(image.resolution(), [WIDTH, HEIGHT]);
         assert_eq!(alpha(&image, 6.0, 0.995), 255);
         // What was there once is dimmer, and still there.
@@ -503,7 +502,7 @@ mod tests {
         let one = trace(1, &[0.0; 13]);
         let two = trace(2, &[0.0; 13]);
         retained.add([&one, &two], false, Retain::Forever, Instant::now());
-        let pixel = retained.image(false).pixels()[(4 * CELLS_PER_DIV) * WIDTH + 100];
+        let pixel = retained.image(None).pixels()[(4 * CELLS_PER_DIV) * WIDTH + 100];
         let [r1, g1, b1, _] = screen::color_of(1).to_array();
         let [r2, g2, b2, _] = screen::color_of(2).to_array();
         assert_eq!(
@@ -530,14 +529,14 @@ mod tests {
         let half = weight(&retained, 0, 6.0, 0.995);
         assert!((half - LEFT_AT_END.sqrt()).abs() < 1e-4, "{}", half);
         assert_eq!(weight(&retained, 0, 6.0, -1.005), 1.0);
-        let image = retained.image(false);
+        let image = retained.image(None);
         assert!(alpha(&image, 6.0, 0.995) < alpha(&image, 6.0, -1.005));
 
         // Gone after its time: nothing to be seen of it.
         retained.add([&new], false, Retain::Secs1, later(1.5));
         assert!(weight(&retained, 0, 6.0, 0.995) < LEFT_AT_END);
-        assert!(alpha(&retained.image(false), 6.0, 0.995) <= 1);
-        assert!(alpha(&retained.image(true), 6.0, 0.995) <= 5);
+        assert!(alpha(&retained.image(None), 6.0, 0.995) <= 1);
+        assert!(alpha(&retained.image(Some(retained.most())), 6.0, 0.995) <= 5);
 
         // Five seconds are five times as long.
         let mut retained = Retained::default();
@@ -565,7 +564,7 @@ mod tests {
         assert_eq!(retained.captures(), 0);
         assert!(
             retained
-                .image(false)
+                .image(None)
                 .pixels()
                 .iter()
                 .all(|pixel| pixel.a() == 0)

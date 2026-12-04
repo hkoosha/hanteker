@@ -1,8 +1,9 @@
 //! UI-side copy of the device settings.
 //!
-//! The device protocol is write-only: settings can not be read back. So the
-//! GUI keeps the desired state here, pushes all of it on connect and pushes
-//! differences afterwards.
+//! What the controls show. On connect it is taken over from the device; what
+//! is changed here goes to the device as the difference to what was applied,
+//! and what the device reads back afterwards, changed by its keys or by
+//! itself, is taken over again.
 
 use std::fmt::Display;
 
