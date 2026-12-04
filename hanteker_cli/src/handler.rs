@@ -1,4 +1,3 @@
-use std::fmt::Display;
 use std::io::Write;
 use std::{env, io};
 
@@ -6,7 +5,7 @@ use anyhow::bail;
 use clap_complete::generate;
 use hanteker_lib::device::cfg::DeviceFunction;
 use hanteker_lib::models::hantek2d42::{CAPTURE_MAX, Hantek2D42};
-use log::{error, warn};
+use log::warn;
 
 use crate::cli::{AwgCli, CaptureCli, ChannelCli, Cli, DeviceCli, ScopeCli, ShellCli, cli_command};
 
@@ -101,6 +100,10 @@ pub(crate) fn handle_channel(
         hantek.channel_disable_bandwidth_limit(cli.channel)?;
     }
 
+    if let Some(coupling) = &cli.coupling {
+        hantek.set_channel_coupling(cli.channel, coupling.clone())?;
+    }
+
     if let Some(probe) = &cli.probe {
         hantek.set_channel_probe(cli.channel, probe.clone())?;
     }
@@ -121,29 +124,30 @@ pub(crate) fn handle_capture(
     cli: &CaptureCli,
     hantek: &mut Hantek2D42,
 ) -> anyhow::Result<()> {
-    if cli.channel.is_empty() {
-        error!("at least one channel must be specified.");
-        std::process::exit(1);
+    // Each channel once, `-c 1 -c 1` being one.
+    let mut channels = cli.channel.clone();
+    channels.sort_unstable();
+    channels.dedup();
+    if channels.is_empty() {
+        bail!("at least one channel must be specified.");
     }
 
+    // Checked before the device is switched, which the library would not.
     if cli.capture_chunk < 64 {
-        error!(
+        bail!(
             "minimum length of chunks=64, asked for={}",
             cli.capture_chunk
         );
-        std::process::exit(1);
     }
-
     // The device has room for so many bytes of a capture and no more.
-    let most = CAPTURE_MAX / cli.channel.len();
+    let most = CAPTURE_MAX / channels.len();
     if cli.capture_chunk > most {
-        error!(
+        bail!(
             "maximum length of chunks={} with {} channel(s), asked for={}",
             most,
-            cli.channel.len(),
+            channels.len(),
             cli.capture_chunk
         );
-        std::process::exit(1);
     }
 
     if cli.force_mode {
@@ -153,37 +157,16 @@ pub(crate) fn handle_capture(
     let out = std::io::stdout();
     let mut lock = out.lock();
 
-    match cli.num_captures {
-        None => {
-            loop {
-                let captured = hantek
-                    .capture(&cli.channel, cli.capture_chunk)
-                    .expect("capture failed");
-                if lock.write_all(&captured).is_err() || lock.flush().is_err() {
-                    // Probably stream closed.
-                    std::process::exit(0);
-                }
-            }
+    let mut left = cli.num_captures;
+    while left != Some(0) {
+        let captured = hantek.capture(&channels, cli.capture_chunk)?;
+        if lock.write_all(&captured).is_err() || lock.flush().is_err() {
+            // Probably stream closed.
+            return Ok(());
         }
-        Some(num) => {
-            for _ in 0..num {
-                let captured = hantek.capture(&cli.channel, cli.capture_chunk);
-
-                if let Err(e) = captured {
-                    // Cast to make CLion happy.
-                    error!("error: {}", &e as &dyn Display);
-                    std::process::exit(1);
-                }
-
-                let captured = captured.unwrap();
-                if lock.write_all(&captured).is_err() || lock.flush().is_err() {
-                    // Probably stream closed.
-                    std::process::exit(0);
-                }
-            }
-            Ok(())
-        }
+        left = left.map(|left| left - 1);
     }
+    Ok(())
 }
 
 pub(crate) fn handle_awg(
@@ -191,10 +174,6 @@ pub(crate) fn handle_awg(
     cli: &AwgCli,
     hantek: &mut Hantek2D42,
 ) -> anyhow::Result<()> {
-    if cli.force_mode {
-        hantek.set_device_function(DeviceFunction::AWG)?;
-    }
-
     if (cli.duty_trap_high.is_some() || cli.duty_trap_low.is_some() || cli.duty_trap_rise.is_some())
         && (cli.duty_trap_high.is_none()
             || cli.duty_trap_rise.is_none()
@@ -207,6 +186,10 @@ pub(crate) fn handle_awg(
 
     if cli.start && cli.stop {
         bail!("must not specify awg start and stop at the same time.");
+    }
+
+    if cli.force_mode {
+        hantek.set_device_function(DeviceFunction::AWG)?;
     }
 
     if let Some(awg_type) = &cli.r#type {
