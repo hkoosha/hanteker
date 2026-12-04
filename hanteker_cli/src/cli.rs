@@ -80,10 +80,12 @@ pub(crate) struct ScopeCli {
     #[arg(long, value_enum)]
     pub(crate) time_scale: Option<TimeScale>,
 
-    #[arg(long)]
+    /// Seconds from the middle of the screen to the trigger point, to the
+    /// right; at the time scale the device has after --time-scale
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) time_offset: Option<f32>,
 
-    #[arg(long, value_name = "CHANNEL")]
+    #[arg(long, value_name = "CHANNEL", value_parser = channel_number())]
     pub(crate) trigger_source: Option<usize>,
 
     #[arg(long, value_enum)]
@@ -120,7 +122,9 @@ pub(crate) struct ChannelCli {
     #[arg(long, value_enum)]
     pub(crate) scale: Option<Scale>,
 
-    #[arg(long)]
+    /// Volts from the middle of the screen up to the zero of the channel; at
+    /// the scale and probe the channel has after --scale and --probe
+    #[arg(long, allow_hyphen_values = true)]
     pub(crate) offset: Option<f32>,
 
     #[arg(long, group = "bandwidth-limit-status")]
@@ -169,7 +173,7 @@ pub(crate) struct AwgCli {
     pub(crate) r#type: Option<AwgType>,
 
     #[arg(long)]
-    pub(crate) frequency: Option<f32>,
+    pub(crate) frequency: Option<u32>,
 
     #[arg(short, long)]
     pub(crate) amplitude: Option<f32>,

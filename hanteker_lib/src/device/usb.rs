@@ -8,35 +8,38 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum HantekUsbError {
-    #[error("failed to read from usb")]
+    #[error("failed to read from usb: {error}")]
     ReadError { error: rusb::Error },
 
-    #[error("failed to write to usb")]
+    #[error("failed to write to usb: {error}")]
     WriteError { error: rusb::Error },
 
-    #[error("error releasing usb interfaces")]
+    #[error("error releasing usb interfaces: {error}")]
     UsbInterfaceReleaseError { error: rusb::Error },
 
-    #[error("error claiming any of usb interfaces")]
+    #[error("error claiming any of usb interfaces: {errors:?}")]
     UsbInterfaceClaimError { errors: Vec<(u8, rusb::Error)> },
 
-    #[error("error reading usb manufacturer string")]
+    #[error("error reading usb manufacturer string: {error}")]
     ManufacturerReadUsbError { error: rusb::Error },
 
-    #[error("error reading usb product string")]
+    #[error("error reading usb product string: {error}")]
     ProductReadUsbError { error: rusb::Error },
 
-    #[error("error reading usb languages")]
+    #[error("error reading usb languages: {error}")]
     ReadLanguagesError { error: rusb::Error },
 
-    #[error("failed to get usb devices")]
+    #[error("failed to get usb devices: {error}")]
     GetUsbDevicesError { error: rusb::Error },
 
-    #[error("failed to open usb devices")]
+    #[error("failed to open usb device: {error}")]
     OpenUsbDeviceError { error: rusb::Error },
 
-    #[error("failed to get usb device config")]
+    #[error("failed to get usb device config: {error}")]
     GetConfigError { error: rusb::Error },
+
+    #[error("failed to reset the usb device: {error}")]
+    ResetError { error: rusb::Error },
 
     #[error("no usb language available, can not read product string")]
     ProductReadNoLanguageAvailable,
@@ -226,10 +229,13 @@ impl HantekUsbDevice {
     pub fn release(&mut self) -> Result<(), HantekUsbError> {
         match self.claimed_interface {
             None => Ok(()),
-            Some(interface_number) => self
-                .handle
-                .release_interface(interface_number)
-                .map_err(|error| HantekUsbError::UsbInterfaceReleaseError { error }),
+            Some(interface_number) => {
+                self.handle
+                    .release_interface(interface_number)
+                    .map_err(|error| HantekUsbError::UsbInterfaceReleaseError { error })?;
+                self.claimed_interface = None;
+                Ok(())
+            }
         }
     }
 
@@ -268,8 +274,8 @@ impl HantekUsbDevice {
             product={}",
             self.device.bus_number(),
             self.device.address(),
-            self.pid(),
             self.vid(),
+            self.pid(),
             match self.device.speed() {
                 Speed::Unknown => "Unknown",
                 Speed::Low => "Low (1.5MPps)",

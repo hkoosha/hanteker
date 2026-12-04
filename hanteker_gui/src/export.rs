@@ -8,7 +8,7 @@ use eframe::egui::{self, ColorImage, Rect};
 
 use crate::analysis::Math;
 use crate::screen::Trace;
-use crate::settings::{H_DIVS, Settings, probe_factor, scale_volts, time_scale_secs};
+use crate::settings::{H_DIVS, Settings, probe_factor};
 
 /// The samples on the screen as CSV: the time from the trigger point in
 /// seconds, then the volts of each channel, then the math trace if there is
@@ -30,12 +30,12 @@ pub fn csv(traces: &[Trace], settings: &Settings, math: Option<&Math>) -> String
     }
     text.push('\n');
 
-    let secs_per_div = time_scale_secs(&settings.time_scale);
+    let secs_per_div = settings.time_scale.secs_per_div();
     let volts_per_div: Vec<f32> = traces
         .iter()
         .map(|trace| {
             let channel = &settings.channels[trace.channel - 1];
-            scale_volts(&channel.scale) * probe_factor(&channel.probe)
+            channel.scale.raw_value() * probe_factor(&channel.probe)
         })
         .collect();
     // The channels are sampled together.
@@ -156,6 +156,7 @@ mod tests {
         let capture = Capture {
             channels: vec![1, 2],
             data,
+            applied: 0,
         };
         let traces = decode(&capture, 100.0);
         let text = csv(&traces, &settings, None);

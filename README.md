@@ -12,17 +12,30 @@ for Linux, Mac and Windows: scope, multimeter and generator, over USB.
     cargo run --release -p hanteker_gui
     cargo run --release -p hanteker_cli -- --help
 
-It needs Rust 1.88 or newer.
+It needs Rust 1.96 or newer.
 
 On Linux the device is for root only unless a udev rule says otherwise, for
 one in `/etc/udev/rules.d/50-hantek.rules`:
 
     SUBSYSTEM=="usb", ATTR{idVendor}=="0483", ATTR{idProduct}=="2d42", TAG+="uaccess"
 
+On Windows the device has to be given the WinUSB driver before these tools
+can open it, with [Zadig](https://zadig.akeo.ie):
+
+1. Plug the scope in and close Hantek's own program.
+2. In Zadig, Options → List All Devices, and pick the device with USB ID
+   `0483 2D42`.
+3. Choose WinUSB as the driver and press Replace Driver (or Install Driver).
+4. Plug the scope in again.
+
+Hantek's own program will likely not find the scope after that. To give the
+device its old driver back, uninstall it in the Device Manager with "delete
+the driver software for this device" ticked, and plug it in again.
+
 ### Tested
-With a Hantek 2C72, on Linux and Mac. The other models answer as the same
-USB device and should work as well; the generator, which the 2C72 does not
-have, is the least tried part. It has not been tried on Windows.
+With a Hantek 2C72, on Linux, Mac and Windows. The other models answer as
+the same USB device and should work as well; the generator, which the 2C72
+does not have, is the least tried part.
 
 ### Disclaimer
 I take no responsibility if this app breaks your oscilloscope! use at your own risk.

@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+use crate::device::CaptureRate;
+use crate::retain::Retain;
+
 /// Nothing of this is worth a complaint if it can not be read or written:
 /// the program then starts as if for the first time.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +17,10 @@ pub struct State {
     pub cursors_level: [f32; 2],
     /// Where the last file was saved.
     pub export_dir: Option<PathBuf>,
+    pub capture_rate: CaptureRate,
+    pub retain: Retain,
+    /// The retained traces in colours for how often they pass.
+    pub retain_graded: bool,
 }
 
 impl Default for State {
@@ -25,6 +32,9 @@ impl Default for State {
             cursors_level_on: false,
             cursors_level: [-1.0, 1.0],
             export_dir: None,
+            capture_rate: CaptureRate::default(),
+            retain: Retain::default(),
+            retain_graded: false,
         }
     }
 }
@@ -53,6 +63,11 @@ impl State {
                 "cursors_level_on" => state.cursors_level_on = value == "true",
                 "cursors_level" => state.cursors_level = pair(value).unwrap_or(state.cursors_level),
                 "export_dir" if !value.is_empty() => state.export_dir = Some(PathBuf::from(value)),
+                "capture_rate" => {
+                    state.capture_rate = CaptureRate::from_name(value).unwrap_or(state.capture_rate)
+                }
+                "retain" => state.retain = Retain::from_name(value).unwrap_or(state.retain),
+                "retain_graded" => state.retain_graded = value == "true",
                 _ => {}
             }
         }
@@ -80,6 +95,9 @@ impl State {
         {
             text += &format!("export_dir={}\n", dir);
         }
+        text += &format!("capture_rate={}\n", self.capture_rate.name());
+        text += &format!("retain={}\n", self.retain.name());
+        text += &format!("retain_graded={}\n", self.retain_graded);
         text
     }
 
@@ -109,10 +127,14 @@ impl State {
         let Some(path) = Self::path() else {
             return;
         };
+        // Written next to it and put in its place, so that a program ended
+        // in the middle of it leaves the last one whole.
+        let new = path.with_extension("conf.new");
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, self.to_text()));
+            .and_then(|()| std::fs::write(&new, self.to_text()))
+            .and_then(|()| std::fs::rename(&new, &path));
         if let Err(error) = written {
             log::debug!("can not write {}: {}", path.display(), error);
         }
@@ -132,6 +154,9 @@ mod tests {
             cursors_level_on: false,
             cursors_level: [0.04, 2.0],
             export_dir: Some(PathBuf::from("/home/user/my captures=1")),
+            capture_rate: CaptureRate::Fastest,
+            retain: Retain::Secs5,
+            retain_graded: true,
         };
         assert_eq!(State::from_text(&state.to_text()), state);
         assert_eq!(
@@ -142,7 +167,9 @@ mod tests {
 
     #[test]
     fn bad_text() {
-        let state = State::from_text("window=0 100\ncursors_time=1 nan\nnonsense\nwhat=ever\n");
+        let state = State::from_text(
+            "window=0 100\ncursors_time=1 nan\nnonsense\nwhat=ever\ncapture_rate=warp\nretain=a while\n",
+        );
         assert_eq!(state, State::default());
     }
 }

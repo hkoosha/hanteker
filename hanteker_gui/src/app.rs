@@ -7,19 +7,23 @@ use eframe::egui::{self, Color32, RichText};
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::{AWG_MAX_LEVEL, DmmReading};
+use hanteker_lib::models::hantek2xx2::{
+    AWG_MAX_LEVEL, BANDWIDTH_LIMITED_HZ, DmmReading, FirmwarePatch, model_bandwidth_hz,
+};
 
-use crate::analysis::{self, Math, MathOp, Volts};
-use crate::device::{Acquire, AcquireMode, Command, DeviceHandle, Event};
+use crate::analysis::{self, Math, MathOp, Spectrum, SpectrumAverage, Volts};
+use crate::device::{
+    Acquire, AcquireMode, Applied, CaptureRate, Command, DeviceHandle, Event, TestSignal,
+};
 use crate::export::{self, Saved};
 use crate::measure;
+use crate::retain::{self, Retain, Retained};
 use crate::screen::{
     self, CHANNEL_COLORS, Graph, GraphLine, MATH_CHANNEL, Marker, ScreenInfo, Trace, Waveform,
 };
 use crate::settings::{
-    AwgSettings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, Settings, V_DIVS, capture_secs,
-    format_volts, format_wait, pretty_unit, probe_factor, samples_per_div, scale_volts,
-    time_scale_secs,
+    Action, AwgSettings, H_DIVS, NUM_CHANNELS, SAMPLES_PER_DIV, Settings, V_DIVS, capture_secs,
+    format_scale, format_volts, format_wait, pretty_unit, probe_factor, samples_per_div,
 };
 use crate::state::State;
 
@@ -84,6 +88,22 @@ enum Link {
     Connected(String),
 }
 
+/// What is shown may be of a signal too fast for the sample rate.
+struct Aliasing {
+    /// Half of the sample rate.
+    nyquist_hz: f64,
+    /// What the input lets through.
+    bandwidth_hz: f64,
+    /// One of the last captures looked like it: see
+    /// [`analysis::looks_aliased`].
+    likely: bool,
+}
+
+/// For how many captures after one that looked aliased the screen goes on
+/// saying so. Not every capture of such a signal looks like it, and what
+/// the screen says is not to change with each.
+const ALIASED_CAPTURES: u8 = 16;
+
 pub struct HantekerApp {
     device: DeviceHandle,
     link: Link,
@@ -98,6 +118,21 @@ pub struct HantekerApp {
     /// Whether the generator was turned on or off here. The device does not
     /// tell.
     awg_output: Option<bool>,
+    /// Whether the device has a generator, if it tells. One that has none
+    /// puts out a square instead, the test signal.
+    has_generator: Option<bool>,
+    /// How many captures more are taken for aliased: see
+    /// [`ALIASED_CAPTURES`].
+    aliased_lately: u8,
+    /// What the firmware of the device can do beyond the stock one.
+    patch: Option<FirmwarePatch>,
+    capture_rate: CaptureRate,
+    /// What the worker was told of it.
+    sent_capture_rate: Option<CaptureRate>,
+    test_signal: TestSignal,
+    /// What the device has been told so far, once it has told what it is set
+    /// to: nothing is sent before.
+    test_signal_applied: Option<TestSignal>,
 
     /// The device is finding its settings by itself and answers nothing
     /// meanwhile.
@@ -112,6 +147,15 @@ pub struct HantekerApp {
     capture_scale: TimeScale,
 
     traces: Vec<Trace>,
+    /// The measurements below the screen, and the capture, settings and
+    /// math they were last added of: other settings start them anew.
+    readout: measure::Readout,
+    readout_of: Option<(u64, Settings, MathOp)>,
+    /// The same for the highest peak of the spectrum, and what the spectrum
+    /// was of: the channel, its volts to the division, the math and of how
+    /// many captures it is the mean.
+    peak_readout: measure::Readout,
+    peak_readout_of: Option<(u64, Settings, SpectrumOf, usize)>,
     error: Option<String>,
     /// What went well, for the status bar.
     notice: Option<String>,
@@ -146,10 +190,47 @@ pub struct HantekerApp {
     cursors_level: [f32; 2],
     /// Draw a curve through the samples where they are far apart.
     smooth: bool,
+    /// How long the traces of past captures stay on the screen.
+    retain: Retain,
+    /// The retained traces in colours for how often they pass a place, not
+    /// in those of their channels.
+    retain_graded: bool,
+    retained: Retained,
+    /// How often the place passed most was passed, for the legend of the
+    /// graded picture: as of when the picture was made.
+    retained_most: f32,
+    /// What the retained traces are of: the settings they were captured at,
+    /// and how they were drawn. Captures of anything else do not belong
+    /// next to them.
+    retained_of: Option<(Settings, bool, MathOp)>,
+    /// The retained traces as the screen draws them, and whether they
+    /// changed since that was made.
+    retained_texture: Option<egui::TextureHandle>,
+    retained_changed: bool,
     view: View,
     math: MathOp,
     /// The channel the spectrum is of, or `MATH_CHANNEL`.
     spectrum_of: usize,
+    /// Of how many captures the spectrum shown is the mean: 1 for the last
+    /// one alone.
+    spectrum_captures: usize,
+    spectrum_average: SpectrumAverage,
+    /// The capture the last spectrum in the mean is of, by `captures`, and
+    /// what it was made of: the channel, its volts to the division, and the
+    /// math trace if it was that.
+    spectrum_averaged: Option<(u64, SpectrumOf)>,
+    /// The spectrum of one capture, kept for as long as it is drawn: the
+    /// capture by `captures`, what it was made of, the seconds per division
+    /// as bits.
+    spectrum_single: Option<((u64, SpectrumOf, u64), Spectrum)>,
+    /// How many captures have come.
+    captures: u64,
+    /// The last change of a time base, a scale or a probe, as the count of
+    /// changes sent with it: a capture asked for before is in other units
+    /// than the settings shown, to be neither drawn nor measured.
+    rescaled_at: Applied,
+    /// The changes the device had carried out before the capture shown.
+    traces_applied: Applied,
 
     dmm_mode: DmmMode,
     /// The mode was chosen here and the device has not been told yet.
@@ -206,6 +287,16 @@ impl HantekerApp {
             awg: AwgSettings::default(),
             awg_applied: None,
             awg_output: None,
+            has_generator: None,
+            aliased_lately: 0,
+            patch: None,
+            capture_rate: state.capture_rate,
+            sent_capture_rate: None,
+            test_signal: TestSignal {
+                frequency_hz: 1000,
+                duty: 50,
+            },
+            test_signal_applied: None,
             auto_setting: false,
             mode: AcquireMode::Stop,
             sent_acquire: None,
@@ -213,14 +304,32 @@ impl HantekerApp {
             capture_since: Instant::now(),
             capture_scale: TimeScale::ms1,
             traces: Vec::new(),
+            readout: measure::Readout::default(),
+            readout_of: None,
+            peak_readout: measure::Readout::default(),
+            peak_readout_of: None,
             cursors_time_on: state.cursors_time_on,
             cursors_time: state.cursors_time,
             cursors_level_on: state.cursors_level_on,
             cursors_level: state.cursors_level,
             smooth: true,
+            retain: state.retain,
+            retain_graded: state.retain_graded,
+            retained: Retained::default(),
+            retained_most: 0.0,
+            retained_of: None,
+            retained_texture: None,
+            retained_changed: false,
             view: View::Time,
             math: MathOp::Off,
             spectrum_of: 1,
+            spectrum_captures: 1,
+            spectrum_average: SpectrumAverage::default(),
+            spectrum_averaged: None,
+            spectrum_single: None,
+            rescaled_at: 0,
+            traces_applied: 0,
+            captures: 0,
             error: None,
             notice: None,
             screen_rect: None,
@@ -263,11 +372,16 @@ impl HantekerApp {
         let events: Vec<Event> = self.device.poll().collect();
         for event in events {
             match event {
-                Event::Connected(info, raw) => {
+                Event::Connected(info, raw, has_generator) => {
                     self.link = Link::Connected(info);
                     // Show what the device is set to. If that is not known,
                     // make the device match what is shown instead.
                     self.unavailable.clear();
+                    self.has_generator = has_generator;
+                    self.test_signal_applied = None;
+                    if has_generator == Some(false) {
+                        self.unavailable.push(DeviceFunction::AWG);
+                    }
                     self.awg_applied = None;
                     self.awg_output = None;
                     // Connecting switches the device to the scope.
@@ -277,9 +391,15 @@ impl HantekerApp {
                         self.settings.clone()
                     });
                     self.traces.clear();
+                    self.clear_retained();
                 }
+                Event::Firmware(patch) => self.patch = patch,
                 Event::Disconnected => {
                     self.link = Link::Disconnected;
+                    // What this device did not have the next one may.
+                    self.unavailable.clear();
+                    self.has_generator = None;
+                    self.patch = None;
                     self.auto_setting = false;
                     self.mode = AcquireMode::Stop;
                     self.sent_acquire = None;
@@ -307,20 +427,20 @@ impl HantekerApp {
                     }
                     self.dmm_reading = Some(reading);
                 }
-                Event::Function(function) => {
+                Event::Function(function, applied) => {
                     // As with the settings: not while a change is on its way.
-                    if self.applied.as_ref() == Some(&self.settings) {
+                    if self.device.is_current(applied) {
                         self.settings.function = function;
                         self.applied = Some(self.settings.clone());
                     }
                 }
-                Event::Awg(read) => match (read, &self.awg_applied) {
+                Event::Awg(read, applied) => match (read, &self.awg_applied) {
                     (Some(read), None) => {
                         self.awg = AwgSettings::from_readback(&read);
                         self.awg_applied = Some(self.awg.clone());
                     }
                     // Not while a change made here is still on its way.
-                    (Some(read), Some(applied)) if *applied == self.awg => {
+                    (Some(read), Some(_)) if self.device.is_current(applied) => {
                         self.awg.follow(&read);
                         self.awg_applied = Some(self.awg.clone());
                     }
@@ -331,6 +451,13 @@ impl HantekerApp {
                     }
                     _ => {}
                 },
+                // Not while a change made here is still on its way.
+                Event::TestSignal(read, applied) => {
+                    if self.test_signal_applied.is_none() || self.device.is_current(applied) {
+                        self.test_signal = read;
+                        self.test_signal_applied = Some(read);
+                    }
+                }
                 Event::FunctionUnavailable(function) => {
                     self.unavailable.push(function.clone());
                     self.error = Some(format!(
@@ -338,19 +465,46 @@ impl HantekerApp {
                         function_name(&function).to_lowercase()
                     ));
                 }
-                Event::Settings(raw) => {
+                Event::Settings(raw, applied) => {
                     // Follow what was changed on the device itself, with its
                     // controls or as a consequence of a change made here:
                     // moving a channel moves its trigger level along. Not
                     // while a change made here is still on its way, though.
-                    if self.applied.as_ref() == Some(&self.settings) {
+                    if self.device.is_current(applied) {
                         self.settings.follow_raw(&raw);
                         self.applied = Some(self.settings.clone());
                     }
                 }
                 Event::Capture(capture) => {
+                    if capture.applied < self.rescaled_at {
+                        continue;
+                    }
+                    self.traces_applied = capture.applied;
                     self.traces =
                         screen::decode(&capture, samples_per_div(&self.settings.time_scale));
+                    self.captures += 1;
+                    self.aliased_lately = if self
+                        .traces
+                        .iter()
+                        .any(|trace| analysis::looks_aliased(&trace.whole))
+                    {
+                        ALIASED_CAPTURES
+                    } else {
+                        self.aliased_lately.saturating_sub(1)
+                    };
+                    if self.retain != Retain::Off {
+                        self.keep_retained();
+                        let math = self.math_trace();
+                        self.retained.add(
+                            self.traces
+                                .iter()
+                                .chain(math.as_ref().map(|math| &math.trace)),
+                            self.smooth,
+                            self.retain,
+                            Instant::now(),
+                        );
+                        self.retained_changed = true;
+                    }
                     self.waiting = false;
                     self.capture_since = Instant::now();
                     self.rate_count += 1;
@@ -402,7 +556,19 @@ impl HantekerApp {
 
         let actions = self.settings.diff(self.applied.as_ref());
         if !actions.is_empty() {
+            let rescales =
+                self.applied.as_ref().is_some_and(|applied| {
+                    applied.time_scale != self.settings.time_scale
+                        || applied.channels.iter().zip(&self.settings.channels).any(
+                            |(applied, now)| {
+                                applied.scale != now.scale || applied.probe != now.probe
+                            },
+                        )
+                });
             self.device.send(Command::Apply(actions));
+            if rescales {
+                self.rescaled_at = self.device.applies();
+            }
         }
         if self.applied.as_ref() != Some(&self.settings) {
             self.applied = Some(self.settings.clone());
@@ -416,6 +582,23 @@ impl HantekerApp {
                 self.device.send(Command::Apply(actions));
                 self.awg_applied = Some(self.awg.clone());
             }
+        }
+
+        if let Some(applied) = self.test_signal_applied
+            && applied != self.test_signal
+        {
+            let signal = self.test_signal;
+            let mut actions: Vec<Action> = Vec::new();
+            if signal.frequency_hz != applied.frequency_hz {
+                actions.push(Box::new(move |d| d.set_awg_frequency(signal.frequency_hz)));
+            }
+            if signal.duty != applied.duty {
+                actions.push(Box::new(move |d| {
+                    d.set_awg_duty_square(signal.duty as f32 / 100.0)
+                }));
+            }
+            self.device.send(Command::Apply(actions));
+            self.test_signal_applied = Some(signal);
         }
 
         // Run is for the function it was pressed in.
@@ -445,6 +628,11 @@ impl HantekerApp {
         // With the trigger mode Single the device stops after a capture, but
         // reading that capture starts it again: left to itself, Run would
         // go on and on. It is to end after the one capture then.
+        if self.sent_capture_rate != Some(self.capture_rate) {
+            self.device.send(Command::Rate(self.capture_rate));
+            self.sent_capture_rate = Some(self.capture_rate);
+        }
+
         let single = self.settings.trigger_mode == TriggerMode::Single;
         let acquire = Acquire {
             mode: match self.mode {
@@ -508,7 +696,9 @@ impl HantekerApp {
             // Run captures with the scope and reads the multimeter.
             let scope = self.settings.function == DeviceFunction::Scope;
             ui.add_enabled_ui(self.can_acquire(), |ui| {
-                let running = self.mode == AcquireMode::Run;
+                // Also while a single capture is waited for: it can take
+                // minutes at the slow time bases.
+                let running = self.mode != AcquireMode::Stop;
                 let label = if running { "Stop" } else { "Run" };
                 if ui
                     .add(
@@ -529,10 +719,10 @@ impl HantekerApp {
                     self.single();
                 }
                 if ui
-                    .add_enabled(scope, egui::Button::new("Auto"))
+                    .add_enabled(self.can_auto(), egui::Button::new("Auto"))
                     .on_hover_text(
                         "Lets the device find settings that show the signal, as its Auto key \
-                         does. It takes about a quarter of a minute. A",
+                         does. It takes about a quarter of a minute. Not while it runs. A",
                     )
                     .clicked()
                 {
@@ -587,16 +777,33 @@ impl HantekerApp {
 
     fn can_single(&self) -> bool {
         self.can_acquire()
-            && self.mode != AcquireMode::Run
+            && self.mode == AcquireMode::Stop
+            && self.settings.function == DeviceFunction::Scope
+    }
+
+    /// Not while capturing: it is not known what the device does with Auto
+    /// while it is locked.
+    fn can_auto(&self) -> bool {
+        self.can_acquire()
+            && self.mode == AcquireMode::Stop
             && self.settings.function == DeviceFunction::Scope
     }
 
     fn can_export(&self) -> bool {
-        self.settings.function == DeviceFunction::Scope && !self.traces.is_empty() && !self.saving
+        self.settings.function == DeviceFunction::Scope
+            && !self.traces.is_empty()
+            && !self.traces_stale()
+            && !self.saving
+    }
+
+    /// Whether the capture shown was taken at another time base, scale or
+    /// probe than the settings are now.
+    fn traces_stale(&self) -> bool {
+        self.traces_applied < self.rescaled_at
     }
 
     fn toggle_run(&mut self) {
-        self.mode = if self.mode == AcquireMode::Run {
+        self.mode = if self.mode != AcquireMode::Stop {
             AcquireMode::Stop
         } else {
             AcquireMode::Run
@@ -653,6 +860,9 @@ impl HantekerApp {
             cursors_level_on: self.cursors_level_on,
             cursors_level: self.cursors_level,
             export_dir: self.export_dir.clone(),
+            capture_rate: self.capture_rate,
+            retain: self.retain,
+            retain_graded: self.retain_graded,
         }
     }
 
@@ -702,7 +912,7 @@ impl HantekerApp {
         if pressed(plain, egui::Key::S) && self.can_single() {
             self.single();
         }
-        if pressed(plain, egui::Key::A) && self.can_acquire() && scope {
+        if pressed(plain, egui::Key::A) && self.can_auto() {
             self.auto_set();
         }
         if !scope || self.auto_setting {
@@ -817,73 +1027,95 @@ impl HantekerApp {
             }
             self.horizontal_controls(ui);
             self.trigger_controls(ui);
+            if self.connected() && self.has_generator == Some(false) {
+                self.test_signal_controls(ui);
+            }
         });
+    }
+
+    /// The square that a device without a generator puts out instead.
+    fn test_signal_controls(&mut self, ui: &mut egui::Ui) {
+        // Until the device has told its frequency there is nothing to change.
+        let known = self.test_signal_applied.is_some();
+        let max = AwgType::Square.max_frequency();
+        let signal = &mut self.test_signal;
+        section(ui, "Test signal", None, |ui| {
+            ui.add_enabled_ui(known, |ui| {
+                grid(ui, "test_signal", |ui| {
+                    ui.label("Frequency");
+                    frequency_control(ui, &mut signal.frequency_hz, max);
+                    ui.end_row();
+
+                    ui.label("High");
+                    ui.add(egui::Slider::new(&mut signal.duty, 0..=100).suffix(" %"));
+                    ui.end_row();
+                });
+            });
+        });
+        signal.frequency_hz = signal.frequency_hz.clamp(1, max);
+        signal.duty = signal.duty.min(100);
     }
 
     fn channel_controls(&mut self, ui: &mut egui::Ui, idx: usize) {
         let color = CHANNEL_COLORS[idx];
         let channel = &mut self.settings.channels[idx];
-        section(
-            ui,
-            &format!("Channel {}", idx + 1),
-            Some(color),
-            true,
-            |ui| {
-                ui.checkbox(&mut channel.enabled, "Enabled");
-                ui.add_enabled_ui(channel.enabled, |ui| {
-                    grid(ui, ("channel", idx), |ui| {
-                        ui.label("Scale");
-                        stepper(
-                            ui,
-                            ("scale", idx),
-                            &mut channel.scale,
-                            Scale::my_iter(),
-                            |v| format!("{}/div", pretty_unit(v)),
-                        );
-                        ui.end_row();
+        // The scale is told with the probe in it, as on the device.
+        let probe = channel.probe.clone();
+        section(ui, &format!("Channel {}", idx + 1), Some(color), |ui| {
+            ui.checkbox(&mut channel.enabled, "Enabled");
+            ui.add_enabled_ui(channel.enabled, |ui| {
+                grid(ui, ("channel", idx), |ui| {
+                    ui.label("Scale");
+                    stepper(
+                        ui,
+                        ("scale", idx),
+                        &mut channel.scale,
+                        Scale::my_iter(),
+                        |v| format!("{}/div", format_scale(v, &probe)),
+                    );
+                    ui.end_row();
 
-                        ui.label("Position");
-                        ui.add(
-                            egui::Slider::new(
-                                &mut channel.offset_div,
-                                -V_DIVS / 2.0..=V_DIVS / 2.0,
-                            )
+                    ui.label("Position");
+                    ui.add(
+                        egui::Slider::new(&mut channel.offset_div, -V_DIVS / 2.0..=V_DIVS / 2.0)
                             .step_by(0.04)
                             .fixed_decimals(2)
                             .suffix(" div"),
-                        );
-                        ui.end_row();
+                    );
+                    ui.end_row();
 
-                        ui.label("Coupling");
-                        ui.horizontal(|ui| {
-                            for option in Coupling::my_iter() {
-                                let text = option.to_string();
-                                ui.selectable_value(&mut channel.coupling, option, text);
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Probe");
-                        ui.horizontal(|ui| {
-                            for option in Probe::my_iter() {
-                                let text = option.to_string().to_lowercase();
-                                ui.selectable_value(&mut channel.probe, option, text);
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Bandwidth");
-                        ui.checkbox(&mut channel.bw_limit, "Limit");
-                        ui.end_row();
+                    ui.label("Coupling");
+                    ui.horizontal(|ui| {
+                        for option in Coupling::my_iter() {
+                            let text = option.to_string();
+                            ui.selectable_value(&mut channel.coupling, option, text);
+                        }
                     });
+                    ui.end_row();
+
+                    ui.label("Probe");
+                    ui.horizontal(|ui| {
+                        for option in Probe::my_iter() {
+                            let text = option.to_string().to_lowercase();
+                            ui.selectable_value(&mut channel.probe, option, text);
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Bandwidth");
+                    ui.checkbox(&mut channel.bw_limit, "Limit");
+                    ui.end_row();
                 });
-            },
-        );
+            });
+        });
     }
 
     fn horizontal_controls(&mut self, ui: &mut egui::Ui) {
+        // Only a patched firmware lets it be chosen.
+        let can_set_rate = self.connected() && self.patch.is_some_and(|patch| patch.restart_timing);
+        let capture_rate = &mut self.capture_rate;
         let settings = &mut self.settings;
-        section(ui, "Horizontal", None, true, |ui| {
+        section(ui, "Horizontal", None, |ui| {
             grid(ui, "horizontal", |ui| {
                 ui.label("Time base");
                 stepper(
@@ -903,13 +1135,28 @@ impl HantekerApp {
                         .suffix(" div"),
                 );
                 ui.end_row();
+
+                if can_set_rate {
+                    ui.label("Capture rate").on_hover_text(CAPTURE_RATE_HINT);
+                    egui::ComboBox::from_id_salt("capture_rate")
+                        .width(110.0)
+                        .selected_text(capture_rate_label(*capture_rate))
+                        .show_ui(ui, |ui| {
+                            for rate in CaptureRate::ALL {
+                                ui.selectable_value(capture_rate, rate, capture_rate_label(rate));
+                            }
+                        })
+                        .response
+                        .on_hover_text(CAPTURE_RATE_HINT);
+                    ui.end_row();
+                }
             });
         });
     }
 
     fn trigger_controls(&mut self, ui: &mut egui::Ui) {
         let settings = &mut self.settings;
-        section(ui, "Trigger", None, true, |ui| {
+        section(ui, "Trigger", None, |ui| {
             grid(ui, "trigger", |ui| {
                 ui.label("Source");
                 ui.horizontal(|ui| {
@@ -959,7 +1206,7 @@ impl HantekerApp {
         let known = !connected || self.awg_applied.is_some();
         let mut output = None;
 
-        section(ui, "Output", None, true, |ui| {
+        section(ui, "Output", None, |ui| {
             ui.add_enabled_ui(connected, |ui| {
                 ui.horizontal(|ui| {
                     for (on, label) in [(true, "On"), (false, "Off")] {
@@ -983,7 +1230,7 @@ impl HantekerApp {
         });
 
         let awg = &mut self.awg;
-        section(ui, "Waveform", None, true, |ui| {
+        section(ui, "Waveform", None, |ui| {
             ui.add_enabled_ui(known, |ui| {
                 grid(ui, "awg", |ui| {
                     ui.label("Shape");
@@ -1000,28 +1247,7 @@ impl HantekerApp {
 
                     let max = awg.waveform.max_frequency();
                     ui.label("Frequency");
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(awg.frequency_hz >= 10, egui::Button::new("÷10"))
-                            .clicked()
-                        {
-                            awg.frequency_hz /= 10;
-                        }
-                        // A hundredth at a time, whatever the decade.
-                        let speed = (awg.frequency_hz as f64 * 0.01).max(0.2);
-                        ui.add(
-                            egui::DragValue::new(&mut awg.frequency_hz)
-                                .range(1..=max)
-                                .speed(speed)
-                                .suffix(" Hz"),
-                        );
-                        if ui
-                            .add_enabled(awg.frequency_hz < max, egui::Button::new("×10"))
-                            .clicked()
-                        {
-                            awg.frequency_hz = awg.frequency_hz.saturating_mul(10).min(max);
-                        }
-                    });
+                    frequency_control(ui, &mut awg.frequency_hz, max);
                     ui.end_row();
 
                     ui.label("");
@@ -1144,20 +1370,80 @@ impl HantekerApp {
         );
     }
 
+    fn clear_retained(&mut self) {
+        if self.retained.captures() > 0 {
+            self.retained.clear();
+            self.retained_changed = true;
+        }
+    }
+
+    /// Keeps the retained traces only as long as they are of what is
+    /// captured now: at other settings the traces are elsewhere on the
+    /// screen, and mean something else.
+    fn keep_retained(&mut self) {
+        let same = self.retain != Retain::Off
+            && self
+                .retained_of
+                .as_ref()
+                .is_some_and(|(settings, smooth, math)| {
+                    *settings == self.settings && *smooth == self.smooth && *math == self.math
+                });
+        if !same {
+            self.clear_retained();
+            self.retained_of = (self.retain != Retain::Off)
+                .then(|| (self.settings.clone(), self.smooth, self.math));
+        }
+    }
+
+    /// The retained traces for the screen, made anew only if there is
+    /// another capture in them.
+    fn retained_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if self.retained.captures() == 0 {
+            self.retained_texture = None;
+            self.retained_changed = false;
+            return None;
+        }
+        let options = egui::TextureOptions::LINEAR;
+        if self.retained_changed || self.retained_texture.is_none() {
+            // Once: it goes over the whole picture.
+            let most = self.retain_graded.then(|| self.retained.most());
+            let image = self.retained.image(most);
+            self.retained_most = most.unwrap_or(0.0);
+            match &mut self.retained_texture {
+                Some(texture) => texture.set(image, options),
+                None => self.retained_texture = Some(ctx.load_texture("retained", image, options)),
+            }
+        }
+        self.retained_changed = false;
+        self.retained_texture.as_ref().map(|texture| texture.id())
+    }
+
     fn scope(&mut self, ui: &mut egui::Ui) {
+        self.keep_retained();
+        let retained = if self.view == View::Time {
+            self.retained_texture(ui.ctx())
+        } else {
+            None
+        };
+
         let settings = &self.settings;
 
         let mut caption = String::new();
         for (idx, channel) in settings.channels.iter().enumerate() {
             if channel.enabled {
-                caption += &format!("CH{} {}/div    ", idx + 1, pretty_unit(&channel.scale));
+                let scale = format_scale(&channel.scale, &channel.probe);
+                caption += &format!("CH{} {}/div    ", idx + 1, scale);
             }
         }
         caption += &format!("H {}/div", pretty_unit(&settings.time_scale));
+        if self.retain != Retain::Off && self.view == View::Time {
+            caption += &format!("    {} retained", self.retained.captures());
+        }
 
         // A change of the time base makes the device start over.
         if self.capture_scale != settings.time_scale {
             self.capture_scale = settings.time_scale.clone();
+            self.aliased_lately = 0;
             self.capture_since = Instant::now();
         }
         let (state, state_color) = match (&self.link, self.mode, self.waiting) {
@@ -1231,6 +1517,8 @@ impl HantekerApp {
                         cursors_time: self.cursors_time_on.then_some(self.cursors_time),
                         cursors_level: self.cursors_level_on.then_some(self.cursors_level),
                         smooth: self.smooth,
+                        retained,
+                        retained_alone: self.retain_graded,
                         caption: &caption,
                         state: &state,
                         state_color,
@@ -1258,9 +1546,188 @@ impl HantekerApp {
             }
         }
 
+        if let Some(outer) = self.screen_rect {
+            self.aliasing_badge(ui, outer, &state);
+            if retained.is_some() && self.retain_graded {
+                self.graded_legend(ui, outer, &caption);
+            }
+        }
+
+        self.measure(ui.ctx(), math.as_ref());
         self.readout(ui, math.as_ref());
         self.cursor_readout(ui);
         self.analysis_row(ui, peak);
+    }
+
+    /// Whether what is shown may be of a signal too fast for the rate it
+    /// was sampled at, which the device does not keep out: see
+    /// [`model_bandwidth_hz`].
+    fn aliasing(&self) -> Option<Aliasing> {
+        let model_hz = match &self.link {
+            Link::Connected(info) => model_bandwidth_hz(info),
+            _ => model_bandwidth_hz(""),
+        };
+        let time_scale = self.settings.time_scale.secs_per_div();
+        let mut found: Option<Aliasing> = None;
+        for trace in &self.traces {
+            let Some(channel) = self.settings.channels.get(trace.channel.wrapping_sub(1)) else {
+                continue;
+            };
+            let aliasing = Aliasing {
+                nyquist_hz: trace.per_div as f64 / time_scale / 2.0,
+                bandwidth_hz: if channel.bw_limit {
+                    BANDWIDTH_LIMITED_HZ
+                } else {
+                    model_hz
+                },
+                likely: self.aliased_lately > 0,
+            };
+            if aliasing.nyquist_hz >= aliasing.bandwidth_hz {
+                continue;
+            }
+            // Of the channels shown, the one that lets the most through.
+            let worse = found
+                .as_ref()
+                .is_none_or(|found| aliasing.bandwidth_hz > found.bandwidth_hz);
+            if worse {
+                found = Some(aliasing);
+            }
+        }
+        found
+    }
+
+    /// What the colours of the graded picture stand for, in the header of
+    /// the screen after its caption: so it is in a PNG of the screen too.
+    fn graded_legend(&self, ui: &mut egui::Ui, outer: egui::Rect, caption: &str) {
+        const BAR: egui::Vec2 = egui::vec2(72.0, 8.0);
+        const STEPS: usize = 24;
+
+        let font = egui::FontId::proportional(12.0);
+        let painter = ui.painter();
+        let width = |text: &str| {
+            painter
+                .layout_no_wrap(text.to_owned(), font.clone(), IDLE_COLOR)
+                .size()
+                .x
+        };
+        // The caption begins at the left edge of the graticule, 18 from
+        // that of the screen.
+        let mut x = outer.left() + 18.0 + width(caption) + 16.0;
+        let top = outer.top() + 5.0;
+        let start = x;
+        x = painter
+            .text(
+                egui::pos2(x, top),
+                egui::Align2::LEFT_TOP,
+                "1",
+                font.clone(),
+                IDLE_COLOR,
+            )
+            .right()
+            + 5.0;
+        let step = BAR.x / STEPS as f32;
+        for idx in 0..STEPS {
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(x + idx as f32 * step, top + 4.0),
+                    egui::vec2(step + 0.5, BAR.y),
+                ),
+                0.0,
+                retain::grade(idx as f32 / (STEPS - 1) as f32),
+            );
+        }
+        x += BAR.x + 5.0;
+        let most = retain::graded_most(self.retained_most);
+        let end = painter.text(
+            egui::pos2(x, top),
+            egui::Align2::LEFT_TOP,
+            format!("{most:.0}"),
+            font,
+            IDLE_COLOR,
+        );
+        let rect = egui::Rect::from_min_max(egui::pos2(start, top), end.max);
+        ui.interact(rect, ui.scope_id().with("graded"), egui::Sense::hover())
+            .on_hover_text(
+                "How many of the retained traces passed a place of the screen, from one \
+                 to the most that passed any. Each step of colour is as many times more: \
+                 what is rare shows next to what is not.",
+            );
+    }
+
+    /// Says in the header of the screen, left of the state, at what rate
+    /// the device samples, dim, and as a warning instead that what is shown
+    /// is aliased if a capture looks like it. That it only can be is so at
+    /// most time bases and is no news: pointing at the rate tells it.
+    fn aliasing_badge(&self, ui: &mut egui::Ui, outer: egui::Rect, state: &str) {
+        // A screen less wide has no room for all of it beside the caption.
+        const WIDE: f32 = 900.0;
+
+        let Some(trace) = self.traces.first() else {
+            return;
+        };
+        let rate_hz = trace.per_div as f64 / self.settings.time_scale.secs_per_div();
+        let rate = format_si(rate_hz, "Sa/s");
+        let aliasing = self.aliasing();
+        let (text, color) = match &aliasing {
+            Some(aliasing) if aliasing.likely => {
+                let text = if outer.width() >= WIDE {
+                    format!(
+                        "Aliasing likely: Fs/2 {} < {} input",
+                        format_si(aliasing.nyquist_hz, "Hz"),
+                        format_si(aliasing.bandwidth_hz, "Hz")
+                    )
+                } else {
+                    "Aliasing likely".to_owned()
+                };
+                (text, WARN_COLOR)
+            }
+            _ => (rate.clone(), IDLE_COLOR),
+        };
+        let font = egui::FontId::proportional(12.0);
+        let painter = ui.painter();
+        // Room for the widest of the states, so that this does not move
+        // when the state goes from RUN to WAIT and back.
+        let state_width = [state, "OFFLINE", "STOP", "WAIT", "RUN"]
+            .into_iter()
+            .map(|state| {
+                painter
+                    .layout_no_wrap(state.to_owned(), font.clone(), color)
+                    .size()
+                    .x
+            })
+            .fold(0.0, f32::max);
+        // The state is at the right end of the header, 18 from the edge.
+        let at = egui::pos2(outer.right() - 18.0 - state_width - 16.0, outer.top() + 5.0);
+        let rect = painter.text(at, egui::Align2::RIGHT_TOP, text, font, color);
+        let hover = match &aliasing {
+            Some(aliasing) => {
+                let nyquist = format_si(aliasing.nyquist_hz, "Hz");
+                let seen = if aliasing.likely {
+                    "The samples of a capture had little to do with each other: it looks \
+                     like a signal at or above that frequency."
+                } else {
+                    "The last captures do not look like it."
+                };
+                format!(
+                    "The device samples at {rate} at this time base and does not \
+                     filter before: what the signal has above half of that, {nyquist}, \
+                     would show as something slower, in the trace and in the spectrum. \
+                     The input lets through up to {}.\n\n{seen}\n\nA faster time base \
+                     samples faster. With `Bandwidth Limit` the input ends at {}. For \
+                     what is far below, like the audio in a stream of bits, a low-pass \
+                     filter before the probe is what helps.",
+                    format_si(aliasing.bandwidth_hz, "Hz"),
+                    format_si(BANDWIDTH_LIMITED_HZ, "Hz"),
+                )
+            }
+            None => format!(
+                "The device samples at {rate} at this time base. Half of that, {}, is \
+                 not below what the input lets through: nothing can be aliased.",
+                format_si(rate_hz / 2.0, "Hz"),
+            ),
+        };
+        ui.interact(rect, ui.scope_id().with("aliasing"), egui::Sense::hover())
+            .on_hover_text(hover);
     }
 
     /// How the samples of a channel, 1 or 2, become volts.
@@ -1268,7 +1735,7 @@ impl HantekerApp {
         let settings = &self.settings.channels[channel - 1];
         Volts {
             offset_div: settings.offset_div,
-            per_div: scale_volts(&settings.scale) * probe_factor(&settings.probe),
+            per_div: settings.scale.raw_value() * probe_factor(&settings.probe),
         }
     }
 
@@ -1308,7 +1775,10 @@ impl HantekerApp {
                     .collect(),
             });
         }
-        let scale = |idx: usize| pretty_unit(&self.settings.channels[idx].scale);
+        let scale = |idx: usize| {
+            let channel = &self.settings.channels[idx];
+            format_scale(&channel.scale, &channel.probe)
+        };
         let caption = format!("X CH1 {}/div    Y CH2 {}/div", scale(0), scale(1));
         screen::show_graph(
             ui,
@@ -1344,6 +1814,11 @@ impl HantekerApp {
     ) -> Option<String> {
         const DB_PER_DIV: f32 = 10.0;
 
+        // Out of `self` while `source` has the traces of it.
+        let mut average = std::mem::take(&mut self.spectrum_average);
+        let mut averaged = self.spectrum_averaged;
+        let mut single = self.spectrum_single.take();
+
         // Of what there is, if what was chosen is not there.
         let source = if self.spectrum_of == MATH_CHANNEL {
             math.map(|math| (&math.trace, math.per_div, math.unit))
@@ -1356,18 +1831,57 @@ impl HantekerApp {
                 .or_else(|| self.traces.first())?;
             Some((trace, self.volts_of(trace.channel).per_div, "V"))
         });
-        let spectrum = source.and_then(|(trace, per_div, _)| {
+        let time_scale = self.settings.time_scale.secs_per_div();
+        let of_capture = |(trace, per_div, _): (&Trace, f32, &str)| {
             let values: Vec<f32> = trace.whole.iter().map(|div| div * per_div).collect();
-            let rate = trace.per_div as f64 / time_scale_secs(&self.settings.time_scale);
-            analysis::spectrum(&values, rate)
-        });
+            analysis::spectrum(&values, trace.per_div as f64 / time_scale)
+        };
+        let spectrum = if self.spectrum_captures <= 1 {
+            average.clear();
+            averaged = None;
+            // Worked out once for a capture, not each time it is drawn.
+            source.and_then(|source| {
+                let made_of = (source.0.channel, source.1.to_bits(), self.math);
+                let key = (self.captures, made_of, time_scale.to_bits());
+                if let Some((kept, spectrum)) = &single
+                    && *kept == key
+                {
+                    return Some(spectrum.clone());
+                }
+                let spectrum = of_capture(source)?;
+                single = Some((key, spectrum.clone()));
+                Some(spectrum)
+            })
+        } else if let Some(source) = source {
+            // Each capture goes into the mean once, however often it is
+            // drawn. The mean is of one thing and of captures that followed
+            // each other: not of what was before another view was shown.
+            let made_of = (source.0.channel, source.1.to_bits(), self.math);
+            let (last, last_made_of) = averaged.unzip();
+            let new = last != Some(self.captures);
+            let other = last_made_of != Some(made_of);
+            if other || (new && last.is_none_or(|last| self.captures != last + 1)) {
+                average.clear();
+            }
+            if (new || other)
+                && let Some(spectrum) = of_capture(source)
+            {
+                average.add(&spectrum, self.spectrum_captures);
+            }
+            averaged = Some((self.captures, made_of));
+            average.spectrum()
+        } else {
+            None
+        };
+        let average_count = average.count();
 
         let mut lines = Vec::new();
         let mut mark = None;
         let mut x_labels = Vec::new();
         let mut y_labels = Vec::new();
         let mut caption = "Spectrum".to_owned();
-        let mut told = None;
+        // The unit of the levels, what the spectrum is of and its peak.
+        let mut peak = None;
         if let (Some((trace, per_div, unit)), Some(spectrum)) = (source, &spectrum) {
             let name = if trace.channel == MATH_CHANNEL {
                 "Math".to_owned()
@@ -1417,16 +1931,59 @@ impl HantekerApp {
                     "Sa/s"
                 ),
             );
+            if self.spectrum_captures > 1 {
+                caption += &format!(
+                    "    mean of {} of {}",
+                    average_count, self.spectrum_captures
+                );
+            }
             if let Some((frequency, level)) = spectrum.peak {
                 mark = Some([x_of(frequency), y_of(level)]);
-                told = Some(format!(
-                    "Peak {}   {:.1} {}",
-                    format_si(frequency, "Hz"),
-                    level,
-                    db
-                ));
             }
+            let made_of = (trace.channel, per_div.to_bits(), self.math);
+            peak = Some((db, made_of, spectrum.peak));
         }
+
+        self.spectrum_average = average;
+        self.spectrum_averaged = averaged;
+        self.spectrum_single = single;
+
+        // Told as the measurements are, three times a second: the mark on
+        // the graph stays with the line drawn.
+        let told =
+            peak.and_then(|(db, made_of, peak)| {
+                let of = (
+                    self.captures,
+                    self.settings.clone(),
+                    made_of,
+                    self.spectrum_captures,
+                );
+                if self.peak_readout_of.as_ref() != Some(&of) {
+                    if self.peak_readout_of.as_ref().is_none_or(
+                        |(_, settings, made_of, captures)| {
+                            (settings, made_of, captures) != (&of.1, &of.2, &of.3)
+                        },
+                    ) {
+                        self.peak_readout.clear();
+                    }
+                    let values = match peak {
+                        Some((frequency, level)) => vec![Some(frequency), Some(level as f64)],
+                        None => vec![None, None],
+                    };
+                    self.peak_readout.add(vec![(made_of.0, values)]);
+                    self.peak_readout_of = Some(of);
+                }
+                if let Some(due) = self.peak_readout.update(Instant::now()) {
+                    ui.ctx().request_repaint_after(due);
+                }
+                let values = self.peak_readout.row(made_of.0)?;
+                Some(format!(
+                    "Peak {}   {:.1} {}",
+                    format_si(values[0]?, "Hz"),
+                    values[1]?,
+                    db
+                ))
+            });
 
         screen::show_graph(
             ui,
@@ -1482,6 +2039,25 @@ impl HantekerApp {
                 if self.math != MathOp::Off {
                     ui.selectable_value(&mut self.spectrum_of, MATH_CHANNEL, "Math");
                 }
+                ui.separator();
+                ui.label("Average");
+                egui::ComboBox::from_id_salt("spectrum_captures")
+                    .selected_text(spectrum_captures_label(self.spectrum_captures))
+                    .show_ui(ui, |ui| {
+                        for captures in SPECTRUM_CAPTURES {
+                            ui.selectable_value(
+                                &mut self.spectrum_captures,
+                                captures,
+                                spectrum_captures_label(captures),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Shows the mean of the spectra of the last captures. What is in one \
+                         capture and not in the next evens out: noise, and the harmonics an \
+                         edge makes that falls between two samples.",
+                    );
                 if let Some(peak) = peak {
                     ui.separator();
                     ui.label(peak);
@@ -1500,7 +2076,7 @@ impl HantekerApp {
                     "Two cursors to drag on the screen. Times are from the trigger point.",
                 );
             if self.cursors_time_on {
-                let secs_per_div = time_scale_secs(&self.settings.time_scale);
+                let secs_per_div = self.settings.time_scale.secs_per_div();
                 let time = |div: f32| (div - self.settings.time_offset_div) as f64 * secs_per_div;
                 let [x1, x2] = self.cursors_time.map(time);
                 ui.label(format!("X1 {}", format_si(x1, "s")));
@@ -1521,6 +2097,40 @@ impl HantekerApp {
                     "Below 500 ns per division the samples are far apart. This draws the \
                      curve sin(x)/x interpolation puts through them, not straight lines.",
                 );
+                ui.separator();
+                if self.retain != Retain::Off && ui.button("Clear").clicked() {
+                    self.clear_retained();
+                }
+                if self.retain != Retain::Off
+                    && ui
+                        .checkbox(&mut self.retain_graded, "Graded")
+                        .on_hover_text(
+                            "Shows the retained traces in colours for how often they pass \
+                             a place, violet where one did to red where most do, in \
+                             place of the colours of the channels: which widths of a \
+                             pulse are the usual ones and which the rare, how far an \
+                             edge moves and where it mostly is.",
+                        )
+                        .changed()
+                {
+                    self.retained_changed = true;
+                }
+                egui::ComboBox::from_id_salt("retain")
+                    .selected_text(self.retain.label())
+                    .width(48.0)
+                    .show_ui(ui, |ui| {
+                        for retain in Retain::ALL {
+                            ui.selectable_value(&mut self.retain, retain, retain.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Keeps the traces of the captures before on the screen, for this long \
+                         or for good: brighter where they pass often. It shows an eye, and \
+                         what happens once in many captures. A change of the settings starts \
+                         it anew.",
+                    );
+                ui.label("Retain");
             });
         });
 
@@ -1535,7 +2145,7 @@ impl HantekerApp {
                     if !channel.enabled {
                         continue;
                     }
-                    let volts_per_div = scale_volts(&channel.scale) * probe_factor(&channel.probe);
+                    let volts_per_div = channel.scale.raw_value() * probe_factor(&channel.probe);
                     let volts = |div: f32| (div - channel.offset_div) * volts_per_div;
                     ui.colored_label(
                         CHANNEL_COLORS[idx],
@@ -1629,70 +2239,115 @@ impl HantekerApp {
         });
     }
 
-    /// Simple measurements of what is on screen.
+    /// Adds the measurements of a capture that is new, or of the last one
+    /// at settings that are, to what is shown.
+    fn measure(&mut self, ctx: &egui::Context, math: Option<&Math>) {
+        let of = (self.captures, self.settings.clone(), self.math);
+        if self.traces_stale() {
+            // Not in the units shown, until the next capture.
+            self.readout.clear();
+            self.readout_of = None;
+        } else if self.readout_of.as_ref() != Some(&of) {
+            if self
+                .readout_of
+                .as_ref()
+                .is_none_or(|(_, settings, math)| (settings, *math) != (&of.1, of.2))
+            {
+                self.readout.clear();
+            }
+            self.readout.add(measure::rows(
+                &self.traces,
+                |channel| self.volts_of(channel),
+                self.settings.time_scale.secs_per_div(),
+                math,
+            ));
+            self.readout_of = Some(of);
+        }
+        // Drawn again when it is due, whether captures come or not.
+        if let Some(due) = self.readout.update(Instant::now()) {
+            ctx.request_repaint_after(due);
+        }
+    }
+
+    /// The measurements as `measure` has them shown.
     fn readout(&self, ui: &mut egui::Ui, math: Option<&Math>) {
         if self.traces.is_empty() {
             ui.weak("No data captured yet.");
             return;
         }
-        if let Some((math, (min, max, mean))) =
-            math.and_then(|math| Some((math, math.trace.min_max_mean()?)))
+        // Each has its place whether there is a value or not: one that
+        // comes and goes with the captures is not to move the others, nor
+        // to make the row longer and shorter.
+        let or_none = |value: Option<String>| value.unwrap_or(NO_VALUE.to_owned());
+        if let Some(math) = math
+            && let Some(values) = self.readout.row(MATH_CHANNEL)
         {
-            let value = |div: f32| format_math(div * math.per_div, math.unit);
+            let value = |idx: usize| or_none(values[idx].map(|v| format_math(v as f32, math.unit)));
             ui.horizontal(|ui| {
                 ui.colored_label(screen::MATH_COLOR, RichText::new("M").strong());
                 ui.label(self.math.label());
                 ui.separator();
-                ui.label(format!("Peak to peak {}", value(max - min)));
+                let widest = if math.unit == "V" {
+                    WIDEST_VOLTS
+                } else {
+                    WIDEST_MATH
+                };
+                measurement(ui, "Peak to peak", &value(measure::PP), widest);
                 ui.separator();
-                ui.label(format!("Mean {}", value(mean)));
+                measurement(ui, "Mean", &value(measure::MEAN), widest);
                 ui.separator();
-                ui.label(format!("Min {}", value(min)));
+                measurement(ui, "Min", &value(measure::MIN), widest);
                 ui.separator();
-                ui.label(format!("Max {}", value(max)));
+                measurement(ui, "Max", &value(measure::MAX), widest);
             });
         }
         for trace in &self.traces {
-            let secs_per_sample = time_scale_secs(&self.settings.time_scale) / trace.per_div as f64;
-            let Some((min, max, mean)) = trace.min_max_mean() else {
+            let Some(values) = self.readout.row(trace.channel) else {
                 continue;
             };
-            let channel = &self.settings.channels[trace.channel - 1];
-            let volts_per_div = scale_volts(&channel.scale) * probe_factor(&channel.probe);
-            let volts = |div: f32| (div - channel.offset_div) * volts_per_div;
+            let volts = |idx: usize| or_none(values[idx].map(|v| format_volts(v as f32)));
             ui.horizontal(|ui| {
                 ui.colored_label(
                     CHANNEL_COLORS[trace.channel - 1],
                     RichText::new(format!("CH{}", trace.channel)).strong(),
                 );
-                ui.label(format!("Vpp {}", format_volts((max - min) * volts_per_div)));
+                measurement(ui, "Vpp", &volts(measure::PP), WIDEST_VOLTS_POSITIVE);
                 ui.separator();
-                ui.label(format!("Mean {}", format_volts(volts(mean))));
+                measurement(ui, "Mean", &volts(measure::MEAN), WIDEST_VOLTS);
                 ui.separator();
-                ui.label(format!("Min {}", format_volts(volts(min))));
+                measurement(ui, "Min", &volts(measure::MIN), WIDEST_VOLTS);
                 ui.separator();
-                ui.label(format!("Max {}", format_volts(volts(max))));
+                measurement(ui, "Max", &volts(measure::MAX), WIDEST_VOLTS);
+                ui.separator();
+                measurement(ui, "RMS", &volts(measure::RMS), WIDEST_VOLTS_POSITIVE);
 
-                let cycles = measure::cycles(&trace.divs);
-                if let Some(rms) = measure::rms(&trace.divs, cycles.as_ref(), volts) {
-                    ui.separator();
-                    ui.label(format!("RMS {}", format_volts(rms)));
-                }
-                ui.separator();
-                match &cycles {
-                    Some(cycles) => {
-                        let period = cycles.period as f64 * secs_per_sample;
-                        ui.label(format!("Freq {}", format_si(1.0 / period, "Hz")));
-                        ui.separator();
-                        ui.label(format!("Period {}", format_si(period, "s")));
-                        ui.separator();
-                        ui.label(format!("Duty {:.1} %", cycles.duty * 100.0));
-                    }
-                    None => {
-                        ui.weak("Freq —").on_hover_text(
+                let period = values[measure::PERIOD];
+                let no_period = |response: egui::Response| {
+                    if period.is_none() {
+                        response.on_hover_text(
                             "Needs at least one whole period of the signal on the screen.",
                         );
                     }
+                };
+                ui.separator();
+                // Of the mean period: the mean of frequencies is not the
+                // frequency of it.
+                let freq = period.map(|period| format_si(1.0 / period, "Hz"));
+                no_period(measurement(ui, "Freq", &or_none(freq), "888.888 kHz"));
+                ui.separator();
+                let time = period.map(|period| format_si(period, "s"));
+                no_period(measurement(ui, "Period", &or_none(time), "888.888 ms"));
+                ui.separator();
+                let duty = values[measure::DUTY].map(|duty| format!("{:.1} %", duty * 100.0));
+                no_period(measurement(ui, "Duty", &or_none(duty), "100.0 %"));
+                // Last, not to move the others when it comes and goes.
+                if trace.clipped {
+                    ui.separator();
+                    ui.colored_label(WARN_COLOR, "Clipped").on_hover_text(
+                        "The signal goes beyond what the device captures at this scale and \
+                         position: Vpp, Min, Max, Mean and RMS may be off. A larger scale \
+                         shows all of it.",
+                    );
                 }
             });
         }
@@ -1751,6 +2406,20 @@ impl eframe::App for HantekerApp {
 
 // ------------------------------------------------------------------ helpers
 
+const CAPTURE_RATE_HINT: &str = "After every capture that is read the device sets its inputs \
+     anew, with a pulse on their relays. The stock firmware takes 100 ms a channel for that, \
+     which is four or five captures in a second. Fast takes 10 ms of pulse and 10 ms of \
+     waiting, Fastest 5 and 5, and both leave out a channel that is off. If the traces are \
+     not where they are with Stock, or the device clicks while it captures, go back to Stock.";
+
+fn capture_rate_label(rate: CaptureRate) -> &'static str {
+    match rate {
+        CaptureRate::Stock => "Stock",
+        CaptureRate::Fast => "Fast",
+        CaptureRate::Fastest => "Fastest",
+    }
+}
+
 fn dmm_mode_label(mode: DmmMode) -> &'static str {
     match mode {
         DmmMode::AcA => "AC A",
@@ -1786,6 +2455,62 @@ fn function_name(function: &DeviceFunction) -> &'static str {
         DeviceFunction::DMM => "Multimeter",
         DeviceFunction::AWG => "Generator",
     }
+}
+
+/// What a spectrum is of: the channel, or `MATH_CHANNEL`, its volts to the
+/// division as bits, and the math.
+type SpectrumOf = (usize, u32, MathOp);
+
+/// Of how many captures the spectrum can be the mean.
+const SPECTRUM_CAPTURES: [usize; 4] = [1, 4, 16, 64];
+
+fn spectrum_captures_label(captures: usize) -> String {
+    match captures {
+        0 | 1 => "Off".to_owned(),
+        captures => format!("{captures} captures"),
+    }
+}
+
+/// As wide as what `format_volts` makes gets, with a sign and without one,
+/// and what `format_math` makes of volts squared.
+const WIDEST_VOLTS: &str = "-888 mV";
+const WIDEST_VOLTS_POSITIVE: &str = "888 mV";
+const WIDEST_MATH: &str = "-88.8888 V²";
+/// In place of a measurement there is none of.
+const NO_VALUE: &str = "—";
+
+/// A measurement in a row of them, in room enough for `widest`, the name at
+/// the left of it and the value at the right: a value that gets longer or
+/// shorter from one capture to the next, a sign coming and going, is neither
+/// to push the ones after it about nor to move its own last digits.
+fn measurement(ui: &mut egui::Ui, name: &str, value: &str, widest: &str) -> egui::Response {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let width_of = |text: String| {
+        ui.painter()
+            .layout_no_wrap(text, font.clone(), color)
+            .size()
+            .x
+    };
+    let width = width_of(format!("{name} {widest}")).max(width_of(format!("{name} {value}")));
+    let size = egui::vec2(width, ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        name,
+        font.clone(),
+        color,
+    );
+    painter.text(
+        rect.right_center(),
+        egui::Align2::RIGHT_CENTER,
+        value,
+        font,
+        color,
+    );
+    response
 }
 
 /// Formats a value in a base unit with a fitting prefix: `0.0123` V as
@@ -1832,11 +2557,37 @@ fn format_math(value: f32, unit: &str) -> String {
     format!("{:.*} {}", decimals, value, unit)
 }
 
+/// A frequency in Hz to drag or type, with buttons to go a decade down or
+/// up, from 1 Hz to `max`.
+fn frequency_control(ui: &mut egui::Ui, frequency: &mut u32, max: u32) {
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(*frequency >= 10, egui::Button::new("÷10"))
+            .clicked()
+        {
+            *frequency /= 10;
+        }
+        // A hundredth at a time, whatever the decade.
+        let speed = (*frequency as f64 * 0.01).max(0.2);
+        ui.add(
+            egui::DragValue::new(frequency)
+                .range(1..=max)
+                .speed(speed)
+                .suffix(" Hz"),
+        );
+        if ui
+            .add_enabled(*frequency < max, egui::Button::new("×10"))
+            .clicked()
+        {
+            *frequency = frequency.saturating_mul(10).min(max);
+        }
+    });
+}
+
 fn section(
     ui: &mut egui::Ui,
     title: &str,
     color: Option<Color32>,
-    open: bool,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
     let mut text = RichText::new(title).strong();
@@ -1845,7 +2596,7 @@ fn section(
     }
     egui::CollapsingHeader::new(text)
         .id_salt(title)
-        .default_open(open)
+        .default_open(true)
         .show(ui, contents);
 }
 

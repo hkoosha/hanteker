@@ -126,16 +126,6 @@ impl HantekCommandBuilder {
             raw[9]  // last
         )
     }
-
-    pub fn print_dump(self) -> Self {
-        println!("{}", self.dump());
-        self
-    }
-
-    pub fn print_dump_raw(self) -> Self {
-        println!("{}", self.dump_raw());
-        self
-    }
 }
 
 impl Default for HantekCommandBuilder {
@@ -176,5 +166,36 @@ impl Into<RawCommand> for HantekCommandBuilder {
         as_array[9] = self.last.expect("last not set");
 
         as_array
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(func: u16, cmd: u8) -> HantekCommandBuilder {
+        HantekCommandBuilder::new()
+            .set_idx(0)
+            .set_boh(0x0a)
+            .set_func(func)
+            .set_cmd(cmd)
+            .set_last(0)
+    }
+
+    #[test]
+    fn layout() {
+        // The function goes low byte first, values little-endian.
+        let raw: RawCommand = command(0x0102, 0x03).set_val_u8(4, 5, 6, 7).into();
+        assert_eq!(raw, [0, 0x0a, 0x02, 0x01, 0x03, 4, 5, 6, 7, 0]);
+        let raw: RawCommand = command(0x0100, 0x16).set_val_u16(0x0bb8, 0x0bb9).into();
+        assert_eq!(raw, [0, 0x0a, 0x00, 0x01, 0x16, 0xb8, 0x0b, 0xb9, 0x0b, 0]);
+        let raw: RawCommand = command(0x0002, 0x01)
+            .set_val_u32(16_777_217)
+            .set_last(0x5a)
+            .into();
+        assert_eq!(
+            raw,
+            [0, 0x0a, 0x02, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x5a]
+        );
     }
 }

@@ -1,16 +1,17 @@
 //! UI-side copy of the device settings.
 //!
-//! The device protocol is write-only: settings can not be read back. So the
-//! GUI keeps the desired state here, pushes all of it on connect and pushes
-//! differences afterwards.
+//! What the controls show. On connect it is taken over from the device; what
+//! is changed here goes to the device as the difference to what was applied,
+//! and what the device reads back afterwards, changed by its keys or by
+//! itself, is taken over again.
 
 use std::fmt::Display;
 
 use hanteker_lib::device::cfg::{
     AwgType, Coupling, DeviceFunction, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
-use hanteker_lib::models::hantek2d42::{
-    AWG_MAX_LEVEL, AwgReadback, Hantek2D42, Hantek2D42Error, RawScopeSettings,
+use hanteker_lib::models::hantek2xx2::{
+    AWG_MAX_LEVEL, AwgReadback, Hantek2xx2, Hantek2xx2Error, RawScopeSettings,
 };
 
 pub const NUM_CHANNELS: usize = 2;
@@ -30,7 +31,7 @@ const FASTEST_SAMPLED_SECS: f64 = 500e-9;
 /// Device units per division, for offsets and trigger level.
 pub const UNITS_PER_DIV: f32 = 25.0;
 
-pub type Action = Box<dyn FnOnce(&mut Hantek2D42) -> Result<(), Hantek2D42Error> + Send>;
+pub type Action = Box<dyn FnOnce(&mut Hantek2xx2) -> Result<(), Hantek2xx2Error> + Send>;
 
 #[derive(Clone, PartialEq)]
 pub struct ChannelSettings {
@@ -333,8 +334,7 @@ impl AwgSettings {
         let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
 
         self.waveform = read.waveform;
-        // Above 16 MHz the frequency goes over the wire in steps of 2 Hz.
-        if self.frequency_hz.abs_diff(read.frequency_hz) > 1 {
+        if self.frequency_hz != read.frequency_hz {
             self.frequency_hz = read.frequency_hz;
         }
         if (self.amplitude_v - read.amplitude_v).abs() > 0.0015 {
@@ -361,8 +361,7 @@ impl AwgSettings {
     /// keys. It checks nothing of what it is sent.
     pub fn limit(&mut self) {
         let max = self.waveform.max_frequency();
-        // The library sends the frequency as a float.
-        self.frequency_hz = (self.frequency_hz.clamp(1, max) as f32) as u32;
+        self.frequency_hz = self.frequency_hz.clamp(1, max);
         self.amplitude_v = millivolts(self.amplitude_v.clamp(0.0, AWG_MAX_LEVEL));
         let room = AWG_MAX_LEVEL - self.amplitude_v;
         self.offset_v = millivolts(self.offset_v.clamp(-room, room));
@@ -392,7 +391,7 @@ impl AwgSettings {
             actions.push(Box::new(move |d| d.set_awg_type(waveform)));
         }
         if changed(|s| s.frequency_hz as f64) {
-            let frequency = self.frequency_hz as f32;
+            let frequency = self.frequency_hz;
             actions.push(Box::new(move |d| d.set_awg_frequency(frequency)));
         }
         if changed(|s| s.amplitude_v as f64) {
@@ -470,11 +469,6 @@ impl AwgSettings {
     }
 }
 
-/// Volts per division for a scale setting.
-pub fn scale_volts(scale: &Scale) -> f32 {
-    scale.raw_value()
-}
-
 pub fn probe_factor(probe: &Probe) -> f32 {
     match probe {
         Probe::X1 => 1.0,
@@ -484,30 +478,13 @@ pub fn probe_factor(probe: &Probe) -> f32 {
     }
 }
 
-/// Turns the library's identifier-like names (`mv500`, `us20`) into `500 mV`,
-/// `20 µs`.
-/// Seconds per horizontal division.
-pub fn time_scale_secs(scale: &TimeScale) -> f64 {
-    // The names are the unit followed by the number: `us20`.
-    let raw = scale.to_string();
-    let split = raw.find(|c: char| c.is_ascii_digit()).unwrap_or(raw.len());
-    let (unit, number) = raw.split_at(split);
-    let factor = match unit {
-        "ns" => 1e-9,
-        "us" => 1e-6,
-        "ms" => 1e-3,
-        _ => 1.0,
-    };
-    number.parse::<f64>().unwrap_or(1.0) * factor
-}
-
 /// Captured samples per horizontal division at a time base.
 ///
 /// Below 500 ns per division the device can not sample any faster. It still
 /// sends as many samples, around the centre of the screen, of which fewer and
 /// fewer are on the screen: one and a quarter per division at 5 ns.
 pub fn samples_per_div(scale: &TimeScale) -> f32 {
-    let secs = time_scale_secs(scale);
+    let secs = scale.secs_per_div();
     if secs < FASTEST_SAMPLED_SECS {
         (secs / FASTEST_SAMPLE_SECS) as f32
     } else {
@@ -526,7 +503,7 @@ const CAPTURE_OVERHEAD_SECS: f64 = 0.25;
 /// out anything, two and a half screens of it, and nothing of a capture can
 /// be had before it is complete.
 pub fn capture_secs(scale: &TimeScale) -> f64 {
-    let secs_per_sample = time_scale_secs(scale) / samples_per_div(scale) as f64;
+    let secs_per_sample = scale.secs_per_div() / samples_per_div(scale) as f64;
     MEMORY_SAMPLES * secs_per_sample + CAPTURE_OVERHEAD_SECS
 }
 
@@ -542,6 +519,8 @@ pub fn format_wait(secs: f64) -> String {
     }
 }
 
+/// Turns the library's identifier-like names (`mv500`, `us20`) into `500 mV`,
+/// `20 µs`.
 pub fn pretty_unit(value: &impl Display) -> String {
     let raw = value.to_string();
     let split = raw.find(|c: char| c.is_ascii_digit()).unwrap_or(raw.len());
@@ -558,6 +537,17 @@ pub fn pretty_unit(value: &impl Display) -> String {
     format!("{} {}", number, unit)
 }
 
+/// What a division of a channel is worth with its probe, the way the device
+/// shows it: `10 V` for 1 V with a x10 probe.
+pub fn format_scale(scale: &Scale, probe: &Probe) -> String {
+    let millivolts = (scale.raw_value() * probe_factor(probe) * 1000.0).round() as u64;
+    match millivolts {
+        0..1_000 => format!("{} mV", millivolts),
+        1_000..1_000_000 => format!("{} V", millivolts / 1_000),
+        _ => format!("{} kV", millivolts / 1_000_000),
+    }
+}
+
 pub fn format_volts(volts: f32) -> String {
     let abs = volts.abs();
     if abs < 1.0 {
@@ -572,7 +562,7 @@ pub fn format_volts(volts: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hanteker_lib::models::hantek2d42::RawChannelSettings;
+    use hanteker_lib::models::hantek2xx2::RawChannelSettings;
 
     fn readback(settings: &AwgSettings) -> AwgReadback {
         AwgReadback {
@@ -586,6 +576,16 @@ mod tests {
             trap_high: settings.trap_high as f32 / 100.0,
             trap_low: settings.trap_low() as f32 / 100.0,
         }
+    }
+
+    #[test]
+    fn scales_with_probes() {
+        assert_eq!(format_scale(&Scale::mv10, &Probe::X1), "10 mV");
+        assert_eq!(format_scale(&Scale::mv100, &Probe::X10), "1 V");
+        assert_eq!(format_scale(&Scale::v1, &Probe::X10), "10 V");
+        assert_eq!(format_scale(&Scale::mv500, &Probe::X100), "50 V");
+        assert_eq!(format_scale(&Scale::v1, &Probe::X1000), "1 kV");
+        assert_eq!(format_scale(&Scale::v10, &Probe::X1000), "10 kV");
     }
 
     #[test]
@@ -727,14 +727,5 @@ mod tests {
         assert_eq!(samples_per_div(&TimeScale::ns200), 50.0);
         assert_eq!(samples_per_div(&TimeScale::ns50), 12.5);
         assert_eq!(samples_per_div(&TimeScale::ns5), 1.25);
-    }
-
-    #[test]
-    fn time_scales() {
-        let close = |scale, secs: f64| (time_scale_secs(&scale) / secs - 1.0).abs() < 1e-9;
-        assert!(close(TimeScale::ns5, 5e-9));
-        assert!(close(TimeScale::us20, 20e-6));
-        assert!(close(TimeScale::ms1, 1e-3));
-        assert!(close(TimeScale::s500, 500.0));
     }
 }

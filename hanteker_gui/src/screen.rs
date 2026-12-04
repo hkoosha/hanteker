@@ -44,6 +44,10 @@ pub struct Trace {
     pub curve_step: usize,
     /// All the samples of the capture, those beyond the screen included.
     pub whole: Vec<f32>,
+    /// Some of the samples on the screen are at the end of what the device
+    /// captures, 0 or 255: the signal may go further, and its levels are
+    /// more than they seem.
+    pub clipped: bool,
 }
 
 /// Samples this many per division or more need no curve between them.
@@ -112,6 +116,33 @@ impl Trace {
         }
         Some((min, max, sum / self.divs.len() as f32))
     }
+
+    /// Where `values` are on the screen if there are `per_div` of them to
+    /// the division, the first one on the first sample: in divisions, from
+    /// the left edge and from the vertical centre.
+    fn placed<'a>(&self, values: &'a [f32], per_div: f32) -> impl Iterator<Item = [f32; 2]> + 'a {
+        let start_div = self.start_div;
+        values
+            .iter()
+            .enumerate()
+            .map(move |(i, &div)| [start_div + i as f32 / per_div, div])
+    }
+
+    /// Where the samples are on the screen.
+    pub fn samples(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        self.placed(&self.divs, self.per_div)
+    }
+
+    /// The line that is drawn for the trace: with `smooth` the curve
+    /// through the samples if there is one, straight from sample to sample
+    /// otherwise.
+    pub fn line(&self, smooth: bool) -> impl Iterator<Item = [f32; 2]> + '_ {
+        if smooth && !self.curve.is_empty() {
+            self.placed(&self.curve, self.per_div * self.curve_step as f32)
+        } else {
+            self.placed(&self.divs, self.per_div)
+        }
+    }
 }
 
 /// Splits raw capture data into one trace per channel.
@@ -138,11 +169,22 @@ pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
                 .collect();
             // In samples, the edges of the screen need not be on one.
             let centre = (divs.len() / 2) as f32;
-            let left = (centre - H_DIVS / 2.0 * per_div).max(0.0);
+            // Fewer samples than the screen holds still have their middle
+            // in its middle.
+            let edge = centre - H_DIVS / 2.0 * per_div;
+            let left = edge.max(0.0);
             let right = centre + H_DIVS / 2.0 * per_div;
             let first = left.floor() as usize;
             let end = (right.ceil() as usize + 1).min(divs.len());
             let first = first.min(end);
+            let clipped = capture
+                .data
+                .iter()
+                .skip(idx)
+                .step_by(step)
+                .take(end)
+                .skip(first)
+                .any(|&raw| raw == u8::MIN || raw == u8::MAX);
             let curve_step = if per_div < DENSE_PER_DIV {
                 (DENSE_PER_DIV / per_div).ceil() as usize
             } else {
@@ -154,8 +196,9 @@ pub fn decode(capture: &Capture, per_div: f32) -> Vec<Trace> {
                 curve_step,
                 divs: divs[first..end].to_vec(),
                 per_div,
-                start_div: (first as f32 - left) / per_div,
+                start_div: (first as f32 - edge) / per_div,
                 whole: divs,
+                clipped,
             }
         })
         .collect()
@@ -188,6 +231,13 @@ pub struct ScreenInfo<'a> {
     /// Draw the curve through the samples where a trace has one, not
     /// straight lines from sample to sample.
     pub smooth: bool,
+    /// The traces of the captures before, as a picture of all the
+    /// divisions of the screen: see [`crate::retain`].
+    pub retained: Option<egui::TextureId>,
+    /// The last capture is in that picture, in a colour for how often its
+    /// places are passed: it is not drawn over it in the colour of its
+    /// channel.
+    pub retained_alone: bool,
     /// Text in the top left corner.
     pub caption: &'a str,
     /// Text in the top right corner.
@@ -428,36 +478,30 @@ pub fn show(ui: &mut egui::Ui, size: egui::Vec2, info: &ScreenInfo) -> ScreenAct
         );
     }
 
-    // Traces, clipped to the graticule.
+    // Traces, clipped to the graticule: those of the captures before under
+    // the one of the last.
     let trace_painter = painter.with_clip_rect(rect);
-    for trace in info.traces.iter().chain(info.math) {
+    if let Some(retained) = info.retained {
+        trace_painter.image(
+            retained,
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    let last = info.retained.is_none() || !info.retained_alone;
+    for trace in info.traces.iter().chain(info.math).filter(|_| last) {
         if trace.divs.len() < 2 {
             continue;
         }
         let color = color_of(trace.channel);
-        let line = |values: &[f32], per_div: f32| -> Vec<Pos2> {
-            values
-                .iter()
-                .enumerate()
-                .map(|(i, &div)| {
-                    pos2(
-                        rect.left() + (trace.start_div + i as f32 / per_div) * div_w,
-                        y_of(div),
-                    )
-                })
-                .collect()
-        };
-        let samples = line(&trace.divs, trace.per_div);
+        let on_screen = |[x, y]: [f32; 2]| pos2(rect.left() + x * div_w, y_of(y));
         if div_w / trace.per_div >= DOT_SPACING {
-            for &sample in &samples {
-                trace_painter.circle_filled(sample, 2.5, color);
+            for sample in trace.samples() {
+                trace_painter.circle_filled(on_screen(sample), 2.5, color);
             }
         }
-        let points = if info.smooth && !trace.curve.is_empty() {
-            line(&trace.curve, trace.per_div * trace.curve_step as f32)
-        } else {
-            samples
-        };
+        let points = trace.line(info.smooth).map(on_screen).collect();
         trace_painter.add(Shape::line(points, Stroke::new(1.5, color)));
     }
 
@@ -814,11 +858,47 @@ pub fn show_graph(ui: &mut egui::Ui, size: egui::Vec2, info: &Graph) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn decode_short() {
+        // Half a screen of samples, in the middle of it.
+        let capture = Capture {
+            channels: vec![1],
+            data: vec![128; 600],
+            applied: 0,
+        };
+        let trace = &decode(&capture, 100.0)[0];
+        assert_eq!(trace.divs.len(), 600);
+        assert_eq!(trace.start_div, 3.0);
+    }
+
+    #[test]
+    fn clipped() {
+        let at = |raw: u8, place: usize| {
+            let mut data = vec![128u8; 1200];
+            data[place] = raw;
+            let capture = Capture {
+                channels: vec![1],
+                data,
+                applied: 0,
+            };
+            decode(&capture, 50.0)[0].clipped
+        };
+        // 50 samples a division: 600 on the screen, from 300 on.
+        assert!(!at(128, 600));
+        assert!(at(255, 600));
+        assert!(at(0, 300));
+        assert!(at(0, 900));
+        // Beyond the screen it does not count.
+        assert!(!at(255, 100));
+        assert!(!at(0, 1100));
+    }
+
     fn capture(channels: Vec<usize>) -> Capture {
         let samples = 1200 * channels.len();
         Capture {
             channels,
             data: (0..samples).map(|i| (i % 251) as u8).collect(),
+            applied: 0,
         }
     }
 
