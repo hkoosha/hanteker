@@ -8,13 +8,15 @@ use std::time::Duration;
 
 use hanteker_lib::models::hantek2xx2::Hantek2xx2;
 
-let context = rusb::Context::new()?;
-let mut hantek = Hantek2xx2::open(&context, Duration::from_millis(1000))?;
-hantek.usb.claim()?;
+let mut hantek = Hantek2xx2::open(Duration::from_millis(1000))?;
+println!("{}", hantek.device_info());
 println!("{:?}", hantek.read_scope_settings()?);
 let samples = hantek.capture(&[1], 1200)?;
-hantek.usb.release()?;
+hantek.close()?;
 ```
+
+The device is claimed from `open` on, until `close` or the drop. Which USB
+library it is talked to with is not part of the API.
 
 With the `cli` feature the enums of the settings can be used as values of
 clap arguments.

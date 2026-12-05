@@ -17,8 +17,10 @@ A cargo workspace of three crates, edition 2024, all of the same version.
 
 ### hanteker_lib
 
-- `device/usb.rs`: `HantekUsbDevice`, finding, claiming and releasing the
-  device with rusb, bulk reads and writes.
+- `device/usb.rs`: `UsbDevice`, finding, claiming and releasing the device
+  with rusb, bulk reads and writes. The only place rusb is used: the crate
+  shows only its own `UsbError` and `DeviceInfo`, so that the USB library
+  can be changed without changing the API.
 - `device/cmd.rs`: `HantekCommandBuilder`, which puts a command together.
 - `device/cfg.rs`: the enums of what can be set (`Scale`, `TimeScale`,
   `Coupling`, `TriggerMode`, `DmmMode`, ...). The library keeps no copy of
@@ -26,8 +28,9 @@ A cargo workspace of three crates, edition 2024, all of the same version.
   enums are clap value enums.
 - `models/hantek2xx2_codes.rs`: the numbers of the protocol, with what is
   known about each. Read its comments before sending anything new.
-- `models/hantek2xx2.rs`: `Hantek2xx2`, one method for each thing the device
-  can be told or asked: settings, `capture`/`try_capture`,
+- `models/hantek2xx2.rs`: `Hantek2xx2`, `open` (which claims the device)
+  and `close`, then one method for each thing the device can be told or
+  asked: settings, `capture`/`try_capture`,
   `read_scope_settings`, `read_dmm`, `read_awg_settings`,
   `set_remote_control`, `auto_set`.
 

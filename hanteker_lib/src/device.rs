@@ -1,3 +1,6 @@
 pub mod cfg;
 pub mod cmd;
-pub mod usb;
+mod usb;
+
+pub(crate) use usb::UsbDevice;
+pub use usb::{DeviceInfo, Speed, UsbError};

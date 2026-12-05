@@ -1564,7 +1564,6 @@ dependencies = [
  "hanteker_lib",
  "log",
  "pretty_env_logger",
- "rusb",
 ]
 
 [[package]]
@@ -1578,7 +1577,6 @@ dependencies = [
  "log",
  "pretty_env_logger",
  "rfd",
- "rusb",
  "winresource",
 ]
 

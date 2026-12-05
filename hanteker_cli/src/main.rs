@@ -38,13 +38,11 @@ fn main() -> anyhow::Result<()> {
     if let Commands::Shell(sub) = &cli.sub_commands {
         handle_shell(&cli, sub);
     } else {
-        let context = rusb::Context::new()?;
-        let mut hantek = Hantek2xx2::open(&context, Duration::from_millis(cli.timeout))?;
-        hantek.usb.claim()?;
+        let mut hantek = Hantek2xx2::open(Duration::from_millis(cli.timeout))?;
         let cmd_result = handle_usb_command(&cli, &mut hantek);
-        let release_result = hantek.usb.release();
+        let close_result = hantek.close();
         cmd_result?;
-        release_result?;
+        close_result?;
     }
 
     Ok(())
