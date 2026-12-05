@@ -18,7 +18,7 @@ A cargo workspace of three crates, edition 2024, all of the same version.
 ### hanteker_lib
 
 - `device/usb.rs`: `UsbDevice`, finding, claiming and releasing the device
-  with rusb, bulk reads and writes. The only place rusb is used: the crate
+  with nusb, bulk reads and writes. The only place nusb is used: the crate
   shows only its own `UsbError` and `DeviceInfo`, so that the USB library
   can be changed without changing the API.
 - `device/cmd.rs`: `HantekCommandBuilder`, which puts a command together.

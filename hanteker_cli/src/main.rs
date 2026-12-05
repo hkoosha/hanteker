@@ -22,7 +22,8 @@ fn init_log(silent: u8, verbose: u8) {
         (s, _) if s > 2 => "",
         (_, 1) => "DEBUG",
         (_, v) if v >= 2 => "TRACE",
-        _ => "INFO",
+        // nusb tells at this level of every device it opens.
+        _ => "INFO,nusb=warn",
     };
 
     let mut builder = formatted_builder();
