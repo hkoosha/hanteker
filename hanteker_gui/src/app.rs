@@ -2372,7 +2372,14 @@ impl Drop for HantekerApp {
 }
 
 impl eframe::App for HantekerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // wgpu keeps the views and bind groups of a texture that is gone
+        // in a list it only empties in `poll`, and nothing else calls
+        // that: the texture of the retained traces goes at every change
+        // of the settings, and what was of it stayed for good.
+        if let Some(render) = frame.wgpu_render_state() {
+            let _ = render.device.poll(eframe::wgpu::PollType::Poll);
+        }
         self.handle_events();
         self.handle_export(ui.ctx());
         self.sync_on_attention(ui.ctx());
