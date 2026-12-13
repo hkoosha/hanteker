@@ -1375,6 +1375,10 @@ impl HantekerApp {
             self.retained.clear();
             self.retained_changed = true;
         }
+        // The texture is written only where the new traces pass: one kept
+        // would show the old ones elsewhere, if a capture is added before
+        // the screen is next drawn.
+        self.retained_texture = None;
     }
 
     /// Keeps the retained traces only as long as they are of what is
@@ -1406,12 +1410,16 @@ impl HantekerApp {
         let options = egui::TextureOptions::LINEAR;
         if self.retained_changed || self.retained_texture.is_none() {
             // Once: it goes over the whole picture.
-            let most = self.retain_graded.then(|| self.retained.most());
-            let image = self.retained.image(most);
-            self.retained_most = most.unwrap_or(0.0);
-            match &mut self.retained_texture {
-                Some(texture) => texture.set(image, options),
-                None => self.retained_texture = Some(ctx.load_texture("retained", image, options)),
+            let picture = self.retained.image(self.retain_graded);
+            self.retained_most = picture.most.unwrap_or(0.0);
+            let texture = self.retained_texture.get_or_insert_with(|| {
+                let clear = egui::ColorImage::filled(retain::SIZE, Color32::TRANSPARENT);
+                ctx.load_texture("retained", clear, options)
+            });
+            // Only the rows traces passed: the rest stays clear until the
+            // picture is cleared, and that drops the texture.
+            if !picture.rows.is_empty() {
+                texture.set_partial([0, picture.rows.start], picture.image, options);
             }
         }
         self.retained_changed = false;
@@ -2364,7 +2372,14 @@ impl Drop for HantekerApp {
 }
 
 impl eframe::App for HantekerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // wgpu keeps the views and bind groups of a texture that is gone
+        // in a list it only empties in `poll`, and nothing else calls
+        // that: the texture of the retained traces goes at every change
+        // of the settings, and what was of it stayed for good.
+        if let Some(render) = frame.wgpu_render_state() {
+            let _ = render.device.poll(eframe::wgpu::PollType::Poll);
+        }
         self.handle_events();
         self.handle_export(ui.ctx());
         self.sync_on_attention(ui.ctx());

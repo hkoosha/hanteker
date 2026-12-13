@@ -1,7 +1,9 @@
 //! What is computed from the captured traces: the math trace and the
 //! spectrum.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use crate::screen::{MATH_CHANNEL, Trace};
 
@@ -162,45 +164,37 @@ const FLOOR_DB: f32 = -200.0;
 ///
 /// The samples are weighted with a Hann window, which keeps a frequency that
 /// does not fit the capture a whole number of times from smearing all over
-/// the spectrum. No fast transform is needed for the few samples there are.
+/// the spectrum.
 pub fn spectrum(samples: &[f32], rate: f64) -> Option<Spectrum> {
     let count = samples.len();
     if count < 8 || rate <= 0.0 {
         return None;
     }
-    let turn = std::f64::consts::TAU / count as f64;
-    let (sin, cos): (Vec<f64>, Vec<f64>) = (0..count).map(|i| (i as f64 * turn).sin_cos()).unzip();
-    let window: Vec<f64> = cos.iter().map(|cos| 0.5 - 0.5 * cos).collect();
+    let transform = Transform::of(count);
+    let window = &transform.window;
     // The mean as the window weighs it: the plain one is off where the
     // capture does not hold whole periods, and what it is off by would show
     // as a level at zero.
     let mean = samples
         .iter()
-        .zip(&window)
+        .zip(window)
         .map(|(&value, weight)| value as f64 * weight)
         .sum::<f64>()
         / window.iter().sum::<f64>();
     let weighted: Vec<f64> = samples
         .iter()
-        .zip(&window)
+        .zip(window)
         .map(|(&value, weight)| (value as f64 - mean) * weight)
         .collect();
     // The window sums up to half the count: this makes a sine of amplitude
     // one come out as one, and the square root of a half is its RMS value.
     let scale = 2.0 / (0.5 * count as f64) * std::f64::consts::FRAC_1_SQRT_2;
 
-    let db: Vec<f32> = (0..=count / 2)
-        .map(|bin| {
-            let (mut re, mut im) = (0.0, 0.0);
-            let mut angle = 0;
-            for &value in &weighted {
-                re += value * cos[angle];
-                im -= value * sin[angle];
-                angle += bin;
-                if angle >= count {
-                    angle -= count;
-                }
-            }
+    let db: Vec<f32> = transform
+        .squares(&weighted)
+        .into_iter()
+        .enumerate()
+        .map(|(bin, square)| {
             // At half the rate, when the count is even, there is no mirror
             // of the frequency to make up for, and what the samples hold of
             // it, every second one up and down, is as high as its RMS value.
@@ -209,7 +203,7 @@ pub fn spectrum(samples: &[f32], rate: f64) -> Option<Spectrum> {
             } else {
                 scale
             };
-            let rms = (re * re + im * im).sqrt() * scale;
+            let rms = square.sqrt() * scale;
             (20.0 * rms.log10()).max(FLOOR_DB as f64) as f32
         })
         .collect();
@@ -217,6 +211,206 @@ pub fn spectrum(samples: &[f32], rate: f64) -> Option<Spectrum> {
     let step = rate / count as f64;
     let peak = peak_of(&db, step);
     Some(Spectrum { db, step, peak })
+}
+
+/// What the transform of so many samples needs whatever the samples are.
+///
+/// A capture is of 1200 samples, which is no power of two: one frequency
+/// at a time that was half as many steps as their number squared, some
+/// seven hundred thousand, with each capture. The fast transform takes a power of
+/// two, so the transform of the samples is made of two of those, of as
+/// many values as a power of two at least twice the samples, by the way of
+/// Bluestein: `nk` is `(n² + k² - (k - n)²) / 2`, which makes the turns
+/// of the samples by `nk` a sum over the differences `k - n`, and that is
+/// what the fast transform does in one go.
+struct Transform {
+    count: usize,
+    /// The Hann window.
+    window: Vec<f64>,
+    /// How many values the fast transforms are of: `count` itself if it is
+    /// a power of two.
+    size: usize,
+    /// For [`fft`] of `size` values: the cosine and the sine of what each
+    /// step of it turns its values by, a half turn backwards in as many
+    /// parts as the step has values to the half. The parts of the step of
+    /// one first, then of two, of four and so on, each next to the other.
+    turns: Vec<(f64, f64)>,
+    /// Unless `count` is a power of two: the cosine and the sine of a half
+    /// turn times `n² / count`, for each sample `n`.
+    chirp: Vec<(f64, f64)>,
+    /// And the transform of the chirp turned the other way, for the
+    /// differences from `1 - count` to `count - 1`, those below zero at the
+    /// end: the real and the imaginary parts.
+    filter: (Vec<f64>, Vec<f64>),
+}
+
+impl Transform {
+    /// The one for `count` samples. Kept for the next spectrum, which is
+    /// mostly of as many samples.
+    fn of(count: usize) -> Rc<Self> {
+        thread_local! {
+            static LAST: RefCell<Option<Rc<Transform>>> = const { RefCell::new(None) };
+        }
+        LAST.with_borrow_mut(|last| match last {
+            Some(transform) if transform.count == count => transform.clone(),
+            _ => last.insert(Rc::new(Self::new(count))).clone(),
+        })
+    }
+
+    fn new(count: usize) -> Self {
+        let turn = std::f64::consts::TAU / count as f64;
+        let window = (0..count)
+            .map(|i| 0.5 - 0.5 * (i as f64 * turn).cos())
+            .collect();
+        let size = if count.is_power_of_two() {
+            count
+        } else {
+            (2 * count - 1).next_power_of_two()
+        };
+        let turns = (0..size.trailing_zeros())
+            .map(|step| 1usize << step)
+            .flat_map(|half| {
+                (0..half).map(move |part| {
+                    let angle = -std::f64::consts::PI * part as f64 / half as f64;
+                    let (sin, cos) = angle.sin_cos();
+                    (cos, sin)
+                })
+            })
+            .collect();
+        let mut transform = Self {
+            count,
+            window,
+            size,
+            turns,
+            chirp: Vec::new(),
+            filter: (Vec::new(), Vec::new()),
+        };
+        if size == count {
+            return transform;
+        }
+        // n² is taken by what it is over whole turns, 2 · count half turns:
+        // the sine of a large angle is not as exact.
+        transform.chirp = (0..count as u64)
+            .map(|n| {
+                let halves = (n * n) % (2 * count as u64);
+                let (sin, cos) = (std::f64::consts::PI * halves as f64 / count as f64).sin_cos();
+                (cos, sin)
+            })
+            .collect();
+        let (mut re, mut im) = (vec![0.0; size], vec![0.0; size]);
+        for (n, &(cos, sin)) in transform.chirp.iter().enumerate() {
+            re[n] = cos;
+            im[n] = sin;
+            if n > 0 {
+                re[size - n] = cos;
+                im[size - n] = sin;
+            }
+        }
+        fft(&mut re, &mut im, &transform.turns);
+        transform.filter = (re, im);
+        transform
+    }
+
+    /// The squares of the magnitudes of the transform of `values`, as many
+    /// as `count`, at each frequency from zero to half of the rate.
+    fn squares(&self, values: &[f64]) -> Vec<f64> {
+        debug_assert_eq!(values.len(), self.count);
+        let bins = self.count / 2 + 1;
+        let (mut re, mut im) = (vec![0.0; self.size], vec![0.0; self.size]);
+        if self.chirp.is_empty() {
+            re.copy_from_slice(values);
+            fft(&mut re, &mut im, &self.turns);
+            return re
+                .iter()
+                .zip(&im)
+                .take(bins)
+                .map(|(re, im)| re * re + im * im)
+                .collect();
+        }
+        // The values turned by the chirp backwards.
+        for ((re, im), (&value, &(cos, sin))) in re
+            .iter_mut()
+            .zip(&mut im)
+            .zip(values.iter().zip(&self.chirp))
+        {
+            *re = value * cos;
+            *im = -value * sin;
+        }
+        fft(&mut re, &mut im, &self.turns);
+        // Times the filter, and the transform back: that is the transform
+        // forwards of what is turned the other way, turned back. The turn
+        // by the chirp, of each frequency, that would follow changes no
+        // magnitude, and is left out.
+        let (filter_re, filter_im) = &self.filter;
+        for ((re, im), (&f_re, &f_im)) in re
+            .iter_mut()
+            .zip(&mut im)
+            .zip(filter_re.iter().zip(filter_im))
+        {
+            let product = (*re * f_re - *im * f_im, *re * f_im + *im * f_re);
+            *re = product.0;
+            *im = -product.1;
+        }
+        fft(&mut re, &mut im, &self.turns);
+        let size = self.size as f64;
+        re.iter()
+            .zip(&im)
+            .take(bins)
+            .map(|(re, im)| (re * re + im * im) / (size * size))
+            .collect()
+    }
+}
+
+/// The fast Fourier transform of as many values as a power of two, in
+/// place. `turns` are what the values are turned by, as [`Transform`] has
+/// them.
+fn fft(re: &mut [f64], im: &mut [f64], turns: &[(f64, f64)]) {
+    let count = re.len();
+    debug_assert!(count.is_power_of_two() && im.len() == count);
+    debug_assert!(count < 2 || turns.len() == count - 1);
+    if count < 2 {
+        return;
+    }
+    // Each value to the place its index has with its bits in reverse.
+    let bits = count.trailing_zeros();
+    for idx in 0..count {
+        let other = idx.reverse_bits() >> (usize::BITS - bits);
+        if other > idx {
+            re.swap(idx, other);
+            im.swap(idx, other);
+        }
+    }
+    // The first step turns nothing: a sum and a difference of each two.
+    // On its own, as half of all the pieces there are to go through are
+    // those of this step, each a loop of one.
+    for values in [&mut *re, &mut *im] {
+        for [a, b] in values.as_chunks_mut::<2>().0 {
+            (*a, *b) = (*a + *b, *a - *b);
+        }
+    }
+    let mut half = 2;
+    while half < count {
+        // From the table, not each from the one before by a product: that
+        // has every step wait for the last.
+        let turns = &turns[half - 1..2 * half - 1];
+        for (re, im) in re
+            .chunks_exact_mut(2 * half)
+            .zip(im.chunks_exact_mut(2 * half))
+        {
+            let (a_re, b_re) = re.split_at_mut(half);
+            let (a_im, b_im) = im.split_at_mut(half);
+            let both = a_re.iter_mut().zip(a_im).zip(b_re.iter_mut().zip(b_im));
+            for (((a_re, a_im), (b_re, b_im)), (w_re, w_im)) in both.zip(turns) {
+                let turned_re = *b_re * w_re - *b_im * w_im;
+                let turned_im = *b_re * w_im + *b_im * w_re;
+                *b_re = *a_re - turned_re;
+                *b_im = *a_im - turned_im;
+                *a_re += turned_re;
+                *a_im += turned_im;
+            }
+        }
+        half *= 2;
+    }
 }
 
 /// Frequency in Hz and level of the highest peak of levels `step` Hz apart.
@@ -379,6 +573,33 @@ mod tests {
         // Nothing of the 1 V, and little far off the sine.
         assert!(spectrum.db[0] < -60.0);
         assert!(spectrum.db[300] < -60.0);
+    }
+
+    #[test]
+    fn transform_as_one_frequency_at_a_time() {
+        // Of a power of two, by the fast transform alone, and of other
+        // counts, by the way of Bluestein: the same as the plain sum.
+        for count in [8, 9, 64, 100, 1024, 1199, 1200, 3000] {
+            let values: Vec<f64> = (0..count)
+                .map(|i| ((i * 7919) % 101) as f64 / 50.0 - 1.0)
+                .collect();
+            let squares = Transform::new(count).squares(&values);
+            assert_eq!(squares.len(), count / 2 + 1);
+            let largest = squares.iter().copied().fold(0.0, f64::max);
+            for (bin, &square) in squares.iter().enumerate() {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (n, &value) in values.iter().enumerate() {
+                    let angle = std::f64::consts::TAU * ((n * bin) % count) as f64 / count as f64;
+                    re += value * angle.cos();
+                    im -= value * angle.sin();
+                }
+                let plain = re * re + im * im;
+                assert!(
+                    (square - plain).abs() <= 1e-9 * largest,
+                    "{count} {bin}: {square} {plain}"
+                );
+            }
+        }
     }
 
     #[test]

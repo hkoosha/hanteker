@@ -50,6 +50,13 @@ const SUSPECT_CAPTURES: u32 = 3;
 /// took none, dozens of captures a second built up, and it stood still
 /// working through them all when it was turned to again.
 const EVENTS_WAITING_MOST: usize = 4;
+/// How soon the window is drawn after an event is sent to it. Not at once:
+/// egui draws twice for each request to draw at once, the second time for
+/// widgets that settle a frame late, and once for one that is to come
+/// later. The second time had the window drawn for every capture twice,
+/// and an event changes nothing that has to settle: what it shows is drawn
+/// once, and what then needs another frame asks for it itself.
+const REPAINT_DELAY: Duration = Duration::from_millis(1);
 /// How far from the value between them most samples are in a capture that
 /// is taken for [`half_empty`]: more than noise is.
 const HALF_EMPTY_APART: u8 = 8;
@@ -484,7 +491,7 @@ impl Worker {
         self.waiting.fetch_add(1, Ordering::Relaxed);
         // If the UI is gone the next recv() ends the thread.
         let _ = self.tx.send(event);
-        self.ctx.request_repaint();
+        self.ctx.request_repaint_after(REPAINT_DELAY);
     }
 
     /// Sends an event that is only good while it is new, unless the window
