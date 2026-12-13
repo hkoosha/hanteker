@@ -1,14 +1,13 @@
 use std::time::{Duration, Instant};
 
 use log::debug;
-use rusb::Context;
 use thiserror::Error;
 
 use crate::device::cfg::{
     AwgType, Coupling, DeviceFunction, DmmMode, Probe, Scale, TimeScale, TriggerMode, TriggerSlope,
 };
 use crate::device::cmd::{HantekCommandBuilder, RawCommand};
-use crate::device::usb::{HantekUsbDevice, HantekUsbError};
+use crate::device::{DeviceInfo, UsbDevice, UsbError};
 use crate::models::hantek2xx2_codes::*;
 
 const IDX: u8 = 0x00;
@@ -64,8 +63,8 @@ const DMM_REPLY_LEN: usize = 14;
 #[derive(Error, Debug)]
 pub enum Hantek2xx2Error {
     #[error("{failed_action}: {error}")]
-    HantekUsbError {
-        error: HantekUsbError,
+    Usb {
+        error: UsbError,
         failed_action: &'static str,
     },
 
@@ -502,6 +501,30 @@ impl Hantek2xx2Error {
     pub fn my_to_string(&self) -> impl std::fmt::Display + '_ {
         self
     }
+
+    /// Whether the device did not answer in time: it may still, a capture
+    /// at a slow time base for one.
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Usb {
+                error: UsbError::Timeout,
+                ..
+            }
+        )
+    }
+
+    /// Whether the device seems to be gone, unplugged. An I/O error is taken
+    /// for that too, though the device may still be there.
+    pub fn is_device_gone(&self) -> bool {
+        matches!(
+            self,
+            Self::Usb {
+                error: UsbError::Disconnected | UsbError::Io,
+                ..
+            }
+        )
+    }
 }
 
 /// One position of the multimeter display.
@@ -642,7 +665,7 @@ impl std::fmt::Display for DmmReading {
 }
 
 pub struct Hantek2xx2 {
-    pub usb: HantekUsbDevice,
+    usb: UsbDevice,
     /// How long a capture is waited for.
     timeout: Duration,
     /// Whether the device's position in the capture data is known to be at
@@ -656,22 +679,37 @@ pub struct Hantek2xx2 {
 }
 
 impl Hantek2xx2 {
-    pub fn new(usb: HantekUsbDevice, timeout: Duration) -> Self {
-        Self {
+    /// Opens the device and claims it, until [`Self::close`] or the drop.
+    /// `timeout` is how long a reply is waited for.
+    pub fn open(timeout: Duration) -> Result<Self, Hantek2xx2Error> {
+        let usb = UsbDevice::open(
+            timeout,
+            (VENDOR_ID__2D42, PRODUCT_ID__2D42),
+            (WRITE_ENDPOINT, READ_ENDPOINT),
+        )
+        .map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: "device open",
+        })?;
+        Ok(Self {
             usb,
             timeout,
             capture_synced: false,
             patch: None,
-        }
+        })
     }
 
-    pub fn open(context: &Context, timeout: Duration) -> Result<Self, Hantek2xx2Error> {
-        let usb = HantekUsbDevice::open(context, timeout, (VENDOR_ID__2D42, PRODUCT_ID__2D42))
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: "device open",
-            })?;
-        Ok(Self::new(usb, timeout))
+    /// Lets the device go, as the drop does, and tells whether that failed.
+    pub fn close(mut self) -> Result<(), Hantek2xx2Error> {
+        self.usb.release().map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: "device release",
+        })
+    }
+
+    /// Where the device is on the USB and what it calls itself there.
+    pub fn device_info(&self) -> &DeviceInfo {
+        self.usb.info()
     }
 
     // ================================================================= DEVICE
@@ -683,8 +721,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "sending Start command to device",
             })
@@ -698,8 +736,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "sending Stop command to device",
             })
@@ -721,12 +759,10 @@ impl Hantek2xx2 {
             })
             .into();
 
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: "setting device function",
-            })?;
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: "setting device function",
+        })?;
 
         let deadline = Instant::now() + FUNCTION_SWITCH_TIMEOUT;
         let mut retried = false;
@@ -768,12 +804,10 @@ impl Hantek2xx2 {
             .set_cmd(SCOPE_AUTO_SETTING)
             .set_val0(0)
             .into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            })?;
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
 
         let deadline = Instant::now() + AUTO_SET_TIMEOUT;
         let mut retried = false;
@@ -810,12 +844,10 @@ impl Hantek2xx2 {
             .set_val0(on as u8)
             .into();
 
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: "setting remote control",
-            })?;
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: "setting remote control",
+        })?;
         Ok(())
     }
 
@@ -828,20 +860,19 @@ impl Hantek2xx2 {
             .set_cmd(SCREEN_READ_KEYS)
             .set_val0(0)
             .into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self
+            .usb
+            .read(&mut reply)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: FAILED_ACTION,
             })?;
-
-        let mut reply = [0u8; CAPTURE_PACKET];
-        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
-            Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            }
-        })?;
         // A whole packet, of which the device only sets the fourth byte, the
         // keys after it and a zero after these. The rest is left over from
         // earlier replies.
@@ -862,20 +893,19 @@ impl Hantek2xx2 {
         const FAILED_ACTION: &str = "reading device function";
 
         let cmd: RawCommand = Self::cmd(FUNC_SCREEN_READ).set_cmd(0).set_val0(0).into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self
+            .usb
+            .read(&mut reply)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: FAILED_ACTION,
             })?;
-
-        let mut reply = [0u8; CAPTURE_PACKET];
-        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
-            Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            }
-        })?;
         // The device sets the function group, the command and the value: the
         // first two bytes are left from what it sent before, samples after
         // a capture, and are no marker to go by.
@@ -907,20 +937,19 @@ impl Hantek2xx2 {
             .set_cmd(SCREEN_READ_HAS_AWG)
             .set_val0(0)
             .into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self
+            .usb
+            .read(&mut reply)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: FAILED_ACTION,
             })?;
-
-        let mut reply = [0u8; CAPTURE_PACKET];
-        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
-            Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            }
-        })?;
         // The device sets the function group, the command and the value: the
         // first two bytes are left from what it sent before, samples after
         // a capture, and are no marker to go by.
@@ -956,23 +985,19 @@ impl Hantek2xx2 {
             .set_cmd(SCREEN_READ_PATCH)
             .set_val0(0)
             .into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            })?;
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
 
         // The stock firmware sends whatever it sent last, as long as that
         // was: nothing at all if it has not sent anything yet.
         let mut reply = [0u8; CAPTURE_PACKET];
-        let patch = match self.usb.read(READ_ENDPOINT, &mut reply) {
+        let patch = match self.usb.read(&mut reply) {
             Ok(len) => FirmwarePatch::from_reply(&reply[..len]),
-            Err(HantekUsbError::ReadError {
-                error: rusb::Error::Timeout,
-            }) => None,
+            Err(UsbError::Timeout) => None,
             Err(error) => {
-                return Err(Hantek2xx2Error::HantekUsbError {
+                return Err(Hantek2xx2Error::Usb {
                     error,
                     failed_action: FAILED_ACTION,
                 });
@@ -1029,20 +1054,19 @@ impl Hantek2xx2 {
             None => builder.set_val0(0),
         }
         .into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action,
+        })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self
+            .usb
+            .read(&mut reply)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action,
             })?;
-
-        let mut reply = [0u8; CAPTURE_PACKET];
-        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
-            Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action,
-            }
-        })?;
         RestartTiming::from_reply(&reply[..len])
             .ok_or(Hantek2xx2Error::UnexpectedReply { failed_action })
     }
@@ -1056,20 +1080,19 @@ impl Hantek2xx2 {
             .set_cmd(SCREEN_READ_SERIAL)
             .set_val0(0)
             .into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self
+            .usb
+            .read(&mut reply)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: FAILED_ACTION,
             })?;
-
-        let mut reply = [0u8; CAPTURE_PACKET];
-        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
-            Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            }
-        })?;
         // The device sets the function group, the command and the text: the
         // first two bytes are left from what it sent before.
         if len < 4 + SERIAL_LEN || reply[2] != 3 || reply[3] != SCREEN_READ_SERIAL {
@@ -1102,8 +1125,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "enabling channel",
             })
@@ -1123,8 +1146,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "disabling channel",
             })
@@ -1148,8 +1171,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting channel coupling",
             })
@@ -1173,8 +1196,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting chanel probe",
             })
@@ -1198,8 +1221,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting channel scale",
             })
@@ -1243,8 +1266,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting channel offset",
             })
@@ -1267,8 +1290,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "enabling channel bandwidth limit",
             })
@@ -1291,8 +1314,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "disabling channel bandwidth limit",
             })
@@ -1381,23 +1404,22 @@ impl Hantek2xx2 {
         self.capture_synced = false;
 
         if self.capture_in_one() {
-            self.usb.write(WRITE_ENDPOINT, &cmd).map_err(|error| {
-                Hantek2xx2Error::HantekUsbError {
-                    error,
-                    failed_action: "capture write command",
-                }
+            self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+                error,
+                failed_action: "capture write command",
             })?;
             // The packets come one after the other and the last one, full
             // or not, ends the read. Room for whole packets: the answer
             // that there is no capture may be longer than what was asked
             // for.
             let mut buffer = vec![0u8; total.next_multiple_of(CAPTURE_PACKET)];
-            let len = self.usb.read(READ_ENDPOINT, &mut buffer).map_err(|error| {
-                Hantek2xx2Error::HantekUsbError {
+            let len = self
+                .usb
+                .read(&mut buffer)
+                .map_err(|error| Hantek2xx2Error::Usb {
                     error,
                     failed_action: "capture read",
-                }
-            })?;
+                })?;
             if buffer[..len] == CAPTURE_NOT_READY {
                 self.capture_synced = true;
                 return Ok(None);
@@ -1417,18 +1439,17 @@ impl Hantek2xx2 {
         let mut buffer = Vec::with_capacity(total);
         let mut packet = [0u8; CAPTURE_PACKET];
         while buffer.len() < total {
-            self.usb.write(WRITE_ENDPOINT, &cmd).map_err(|error| {
-                Hantek2xx2Error::HantekUsbError {
-                    error,
-                    failed_action: "capture write command",
-                }
+            self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+                error,
+                failed_action: "capture write command",
             })?;
-            let len = self.usb.read(READ_ENDPOINT, &mut packet).map_err(|error| {
-                Hantek2xx2Error::HantekUsbError {
+            let len = self
+                .usb
+                .read(&mut packet)
+                .map_err(|error| Hantek2xx2Error::Usb {
                     error,
                     failed_action: "capture read",
-                }
-            })?;
+                })?;
 
             if buffer.is_empty() && packet[..len] == CAPTURE_NOT_READY {
                 // The device stays at the start in this case.
@@ -1480,27 +1501,23 @@ impl Hantek2xx2 {
                 return Err(error);
             }
             debug!("resetting usb device after: {}", error);
-            self.usb
-                .handle
-                .reset()
-                .map_err(|error| Hantek2xx2Error::HantekUsbError {
-                    error: HantekUsbError::ResetError { error },
-                    failed_action: "usb reset",
-                })?;
+            self.usb.reset().map_err(|error| Hantek2xx2Error::Usb {
+                error,
+                failed_action: "usb reset",
+            })?;
             std::thread::sleep(USB_RESET_DELAY);
         }
     }
 
     fn try_reset_capture_state(&mut self) -> Result<(), Hantek2xx2Error> {
         const FAILED_ACTION: &str = "capture reset";
-        let usb_error = |error| Hantek2xx2Error::HantekUsbError {
+        let usb_error = |error| Hantek2xx2Error::Usb {
             error,
             failed_action: FAILED_ACTION,
         };
 
         // Whatever an earlier program asked for and did not read.
-        self.drain()
-            .map_err(|error| usb_error(HantekUsbError::ReadError { error }))?;
+        self.drain().map_err(usb_error)?;
 
         // Asked every time, not taken from what is known: the stock firmware
         // writes samples over its settings and saves them when asked for no
@@ -1519,12 +1536,8 @@ impl Hantek2xx2 {
                 .set_val_u16(0, 0)
                 .set_last(SCOPE_CAPTURE_IN_ONE)
                 .into();
-            self.usb.write(WRITE_ENDPOINT, &cmd).map_err(usb_error)?;
-            return match self
-                .usb
-                .read(READ_ENDPOINT, &mut packet)
-                .map_err(usb_error)?
-            {
+            self.usb.write(&cmd).map_err(usb_error)?;
+            return match self.usb.read(&mut packet).map_err(usb_error)? {
                 0 => Ok(()),
                 _ => Err(Hantek2xx2Error::UnexpectedReply {
                     failed_action: FAILED_ACTION,
@@ -1543,11 +1556,8 @@ impl Hantek2xx2 {
         // the device is at the start again. So it is after telling that it
         // has no capture, which it only does at the start.
         for _ in 0..=RESYNC_TOTAL / CAPTURE_PACKET {
-            self.usb.write(WRITE_ENDPOINT, &cmd).map_err(usb_error)?;
-            let len = self
-                .usb
-                .read(READ_ENDPOINT, &mut packet)
-                .map_err(usb_error)?;
+            self.usb.write(&cmd).map_err(usb_error)?;
+            let len = self.usb.read(&mut packet).map_err(usb_error)?;
             if len < CAPTURE_PACKET {
                 return Ok(());
             }
@@ -1558,16 +1568,12 @@ impl Hantek2xx2 {
     }
 
     /// Reads and drops whatever the device has to send, until it is quiet.
-    fn drain(&mut self) -> Result<(), rusb::Error> {
+    fn drain(&mut self) -> Result<(), UsbError> {
         let mut packet = [0u8; CAPTURE_PACKET];
         loop {
-            match self
-                .usb
-                .handle
-                .read_bulk(READ_ENDPOINT, &mut packet, RESYNC_TIMEOUT)
-            {
+            match self.usb.read_timeout(&mut packet, RESYNC_TIMEOUT) {
                 Ok(_) => {}
-                Err(rusb::Error::Timeout) => return Ok(()),
+                Err(UsbError::Timeout) => return Ok(()),
                 Err(error) => return Err(error),
             }
         }
@@ -1581,20 +1587,19 @@ impl Hantek2xx2 {
             .set_cmd(SCOPE_READ_SETTINGS)
             .set_val0(0)
             .into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self
+            .usb
+            .read(&mut reply)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: FAILED_ACTION,
             })?;
-
-        let mut reply = [0u8; CAPTURE_PACKET];
-        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
-            Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            }
-        })?;
         if len != SETTINGS_REPLY_LEN
             || reply[0] != REPLY_MARKER
             || reply[1] as usize != SETTINGS_REPLY_LEN
@@ -1619,8 +1624,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting time scale",
             })
@@ -1652,8 +1657,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting time offset",
             })
@@ -1672,8 +1677,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting trigger source",
             })
@@ -1690,8 +1695,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting trigger slope",
             })
@@ -1705,8 +1710,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting trigger mode",
             })
@@ -1753,8 +1758,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting trigger level",
             })
@@ -1773,9 +1778,9 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
+            .write(&cmd)
             .map(|_| ())
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting multimeter mode",
             })
@@ -1786,20 +1791,19 @@ impl Hantek2xx2 {
         const FAILED_ACTION: &str = "reading multimeter";
 
         let cmd: RawCommand = Self::cmd(FUNC_DMM_READ).set_cmd(0).set_val0(0).into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self
+            .usb
+            .read(&mut reply)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: FAILED_ACTION,
             })?;
-
-        let mut reply = [0u8; CAPTURE_PACKET];
-        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
-            Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            }
-        })?;
         if len != DMM_REPLY_LEN
             || reply[0] != REPLY_MARKER
             || reply[1] as usize != DMM_REPLY_LEN - 3
@@ -1822,8 +1826,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting awg mode",
             })
@@ -1845,8 +1849,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting awg frequency",
             })
@@ -1862,8 +1866,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting awg amplitude",
             })
@@ -1879,8 +1883,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting awg offset",
             })
@@ -1899,8 +1903,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting awg square duty",
             })
@@ -1917,8 +1921,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting awg ramp duty",
             })
@@ -1956,8 +1960,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "setting awg trapezoid duty",
             })
@@ -1971,8 +1975,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "awg start",
             })
@@ -1986,8 +1990,8 @@ impl Hantek2xx2 {
             .into();
 
         self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+            .write(&cmd)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: "awg stop",
             })
@@ -2000,20 +2004,19 @@ impl Hantek2xx2 {
         const FAILED_ACTION: &str = "reading generator settings";
 
         let cmd: RawCommand = Self::cmd(FUNC_AWG_READ).set_cmd(setting).set_val0(0).into();
-        self.usb
-            .write(WRITE_ENDPOINT, &cmd)
-            .map_err(|error| Hantek2xx2Error::HantekUsbError {
+        self.usb.write(&cmd).map_err(|error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: FAILED_ACTION,
+        })?;
+
+        let mut reply = [0u8; CAPTURE_PACKET];
+        let len = self
+            .usb
+            .read(&mut reply)
+            .map_err(|error| Hantek2xx2Error::Usb {
                 error,
                 failed_action: FAILED_ACTION,
             })?;
-
-        let mut reply = [0u8; CAPTURE_PACKET];
-        let len = self.usb.read(READ_ENDPOINT, &mut reply).map_err(|error| {
-            Hantek2xx2Error::HantekUsbError {
-                error,
-                failed_action: FAILED_ACTION,
-            }
-        })?;
         // Marker, length, function group, command, value, marker.
         if len != AWG_REPLY_LEN || reply[0] != REPLY_MARKER || reply[2] != 2 || reply[3] != setting
         {
@@ -2131,6 +2134,24 @@ pub fn model_bandwidth_hz(model: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_errors() {
+        let usb = |error| Hantek2xx2Error::Usb {
+            error,
+            failed_action: "capture read",
+        };
+        assert!(usb(UsbError::Timeout).is_timeout());
+        assert!(!usb(UsbError::Timeout).is_device_gone());
+        assert!(usb(UsbError::Disconnected).is_device_gone());
+        assert!(usb(UsbError::Io).is_device_gone());
+        assert!(!usb(UsbError::Busy).is_device_gone());
+        assert!(!Hantek2xx2Error::CaptureNotReady.is_timeout());
+        assert_eq!(
+            usb(UsbError::Timeout).to_string(),
+            "capture read: timed out"
+        );
+    }
 
     #[test]
     fn patch_replies() {

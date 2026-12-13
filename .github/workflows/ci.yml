@@ -34,37 +34,19 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
-      - name: Install the libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev libudev-dev
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy
       - uses: Swatinem/rust-cache@v2
-      # As for the build below: libusb of the system on Linux only.
       - name: Clippy
-        run: |
-          if [ "$RUNNER_OS" != Linux ]; then
-            vendored='LIBUSB_1.0_NO_PKG_CONFIG=1'
-          fi
-          env $vendored cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: |
-          if [ "$RUNNER_OS" != Linux ]; then
-            vendored='LIBUSB_1.0_NO_PKG_CONFIG=1'
-          fi
-          env $vendored cargo test --workspace
+        run: cargo test --workspace
 
   msrv:
     name: Oldest Rust
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install the libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev libudev-dev
       # The rust-version of the manifests.
       - name: Install Rust
         run: rustup toolchain install 1.96 --profile minimal
@@ -108,26 +90,13 @@ jobs:
             target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v7
-      - name: Install the libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev libudev-dev
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      # On Linux libusb is the one of the system. Elsewhere there is none to
-      # rely on, so libusb1-sys is kept from finding one and builds its own
-      # into the binary.
       - name: Build
-        run: |
-          # The name has a dot in it: only env can set it.
-          if [ "$RUNNER_OS" != Linux ]; then
-            vendored='LIBUSB_1.0_NO_PKG_CONFIG=1'
-          fi
-          env $vendored cargo build --release --workspace --target ${{ matrix.target }}
+        run: cargo build --release --workspace --target ${{ matrix.target }}
       # Artifacts do not keep the executable bit, a tarball does.
       - name: Package
         run: |

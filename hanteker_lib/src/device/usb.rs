@@ -1,293 +1,455 @@
-use std::time::Duration;
+//! The device on the USB. Which USB library this is done with stays in
+//! here: nothing of it is in the API of the crate, so that it can be changed
+//! for another one without the users of the crate noticing.
+
+use std::fmt;
+use std::time::{Duration, Instant};
 
 use log::{debug, trace};
-use rusb::{
-    ConfigDescriptor, Context, Device, DeviceDescriptor, DeviceHandle, Language, Speed, UsbContext,
-};
+use nusb::transfer::{Buffer, Bulk, Completion, In, Out, TransferError};
+use nusb::{Device, DeviceId, Endpoint, ErrorKind, Interface, MaybeFuture};
 use thiserror::Error;
 
-#[derive(Error, Debug)]
-pub enum HantekUsbError {
-    #[error("failed to read from usb: {error}")]
-    ReadError { error: rusb::Error },
+/// How long after a failed transfer the device may still be in the list of
+/// the system although it is unplugged: macOS has it there for a while.
+const GONE_WAIT: Duration = Duration::from_millis(250);
 
-    #[error("failed to write to usb: {error}")]
-    WriteError { error: rusb::Error },
+/// How long a device that was reset is waited for to be there again.
+#[cfg(not(windows))]
+const RESET_COMEBACK: Duration = Duration::from_secs(3);
 
-    #[error("error releasing usb interfaces: {error}")]
-    UsbInterfaceReleaseError { error: rusb::Error },
+/// What went wrong on the USB.
+#[derive(Error, Clone, PartialEq, Eq, Debug)]
+pub enum UsbError {
+    #[error("no device {vid:04x}:{pid:04x} found")]
+    NotFound { vid: u16, pid: u16 },
 
-    #[error("error claiming any of usb interfaces: {errors:?}")]
-    UsbInterfaceClaimError { errors: Vec<(u8, rusb::Error)> },
+    #[error("{count} devices {vid:04x}:{pid:04x} found, only one can be used")]
+    TooMany { vid: u16, pid: u16, count: usize },
 
-    #[error("error reading usb manufacturer string: {error}")]
-    ManufacturerReadUsbError { error: rusb::Error },
+    #[error("timed out")]
+    Timeout,
 
-    #[error("error reading usb product string: {error}")]
-    ProductReadUsbError { error: rusb::Error },
+    #[error("the device is gone")]
+    Disconnected,
 
-    #[error("error reading usb languages: {error}")]
-    ReadLanguagesError { error: rusb::Error },
+    #[error("input/output error")]
+    Io,
 
-    #[error("failed to get usb devices: {error}")]
-    GetUsbDevicesError { error: rusb::Error },
+    #[error("access denied, the device is not for this user")]
+    Access,
 
-    #[error("failed to open usb device: {error}")]
-    OpenUsbDeviceError { error: rusb::Error },
+    #[error("the device is busy, another program has it")]
+    Busy,
 
-    #[error("failed to get usb device config: {error}")]
-    GetConfigError { error: rusb::Error },
-
-    #[error("failed to reset the usb device: {error}")]
-    ResetError { error: rusb::Error },
-
-    #[error("no usb language available, can not read product string")]
-    ProductReadNoLanguageAvailable,
-
-    #[error("no usb language available, can not read manufacturer string")]
-    ManufacturerReadNoLanguageAvailable,
-
-    #[error("no usb device found with required vid={vid}, pid={pid}")]
-    NoDeviceFound { vid: u16, pid: u16 },
-
-    #[error("too many devices found, pid={pid}, vid={vid}, number_of_devices={instances}")]
-    TooManyDevicesFound {
-        pid: u16,
-        vid: u16,
-        instances: usize,
-    },
-
-    #[error("an interface is already claimed, interface_no={interface}")]
-    InterfaceAlreadyClaimed { interface: u8 },
-
-    #[error("no interface is claimed yet for the requested operation")]
-    NoInterfaceClaimed,
+    #[error("{0}")]
+    Other(String),
 }
 
-impl HantekUsbError {
-    // Because CLion doesn't like the Display implemented by thiserror.
-    pub fn my_to_string(&self) -> impl std::fmt::Display + '_ {
-        self
+impl From<nusb::Error> for UsbError {
+    fn from(error: nusb::Error) -> Self {
+        match error.kind() {
+            ErrorKind::Disconnected => Self::Disconnected,
+            ErrorKind::Busy => Self::Busy,
+            ErrorKind::PermissionDenied => Self::Access,
+            _ => Self::Other(error.to_string()),
+        }
     }
 }
 
-pub struct HantekUsbDevice {
-    timeout: Duration,
-    claimed_interface: Option<u8>,
-    pub device: Device<Context>,
-    pub descriptor: DeviceDescriptor,
-    pub handle: DeviceHandle<Context>,
-    pub language: Option<Language>,
-    pub config: ConfigDescriptor,
+impl From<TransferError> for UsbError {
+    fn from(error: TransferError) -> Self {
+        match error {
+            // Transfers are only cancelled here when they take too long.
+            TransferError::Cancelled => Self::Timeout,
+            TransferError::Disconnected => Self::Disconnected,
+            TransferError::Fault | TransferError::Unknown(_) => Self::Io,
+            error => Self::Other(error.to_string()),
+        }
+    }
 }
 
-impl HantekUsbDevice {
-    pub fn open(
-        context: &Context,
+/// How fast the device is connected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Speed {
+    Low,
+    Full,
+    High,
+    Super,
+    SuperPlus,
+}
+
+impl fmt::Display for Speed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Low => "Low (1.5 Mbit/s)",
+            Self::Full => "Full (12 Mbit/s)",
+            Self::High => "High (480 Mbit/s)",
+            Self::Super => "Super (5 Gbit/s)",
+            Self::SuperPlus => "SuperPlus (10 Gbit/s)",
+        })
+    }
+}
+
+/// Where the device is on the USB and what it calls itself there.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeviceInfo {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    /// What the system calls the bus: a number on Linux, not so everywhere.
+    pub bus: String,
+    pub address: u8,
+    pub speed: Option<Speed>,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+}
+
+impl fmt::Display for DeviceInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unknown = "unknown";
+        write!(
+            f,
+            "USB Bus={} Device={:03} ID={:04X}:{:04X} Speed={}\n\
+            manufacturer={}\n\
+            product={}",
+            self.bus,
+            self.address,
+            self.vendor_id,
+            self.product_id,
+            self.speed.map_or(unknown.to_string(), |s| s.to_string()),
+            self.manufacturer.as_deref().unwrap_or(unknown),
+            self.product.as_deref().unwrap_or(unknown),
+        )
+    }
+}
+
+/// The device opened, with an interface claimed.
+struct Claimed {
+    // Dropped in this order: the endpoints hold the interface.
+    ep_out: Endpoint<Bulk, Out>,
+    ep_in: Endpoint<Bulk, In>,
+    interface: Interface,
+    #[cfg_attr(windows, allow(dead_code))]
+    device: Device,
+    id: DeviceId,
+}
+
+/// The device opened, with an interface of it claimed from opening until
+/// [`UsbDevice::release`] or the drop.
+pub(crate) struct UsbDevice {
+    claimed: Option<Claimed>,
+    timeout: Duration,
+    #[cfg_attr(windows, allow(dead_code))]
+    ids: (u16, u16),
+    #[cfg_attr(windows, allow(dead_code))]
+    endpoints: (u8, u8),
+    info: DeviceInfo,
+}
+
+impl UsbDevice {
+    /// Opens the one device of this vendor and product there is, claims an
+    /// interface of it, and takes the bulk endpoints `endpoints`, out and
+    /// in, to talk to it.
+    pub(crate) fn open(
         timeout: Duration,
-        (vid, pid): (u16, u16),
-    ) -> Result<Self, HantekUsbError> {
-        let (device, descriptor) = Self::find_single_device(context, (vid, pid))?;
-
-        let handle = device
-            .open()
-            .map_err(|error| HantekUsbError::OpenUsbDeviceError { error })?;
-
-        let language = Self::get_device_language(&handle, timeout)?;
-
-        let config = device
-            .config_descriptor(0)
-            .map_err(|error| HantekUsbError::GetConfigError { error })?;
-
+        ids: (u16, u16),
+        endpoints: (u8, u8),
+    ) -> Result<Self, UsbError> {
+        let (claimed, info) = Self::claim(ids, endpoints, None)?;
         Ok(Self {
+            claimed: Some(claimed),
             timeout,
-            claimed_interface: None,
-            device,
-            descriptor,
-            handle,
-            language,
-            config,
+            ids,
+            endpoints,
+            info,
         })
     }
 
-    // =========================================================================
-
-    fn find_devices(
-        context: &Context,
+    /// Finds the device, not the one known to the system as `not` if that
+    /// is given, opens and claims it.
+    fn claim(
         (vid, pid): (u16, u16),
-    ) -> Result<Vec<(Device<Context>, DeviceDescriptor)>, HantekUsbError> {
-        Ok(context
-            .devices()
-            .map_err(|error| HantekUsbError::GetUsbDevicesError { error })?
-            .iter()
-            .map(|dev| (dev.device_descriptor(), dev))
-            .map(|(device_descriptor, device)| (device, device_descriptor))
-            .filter_map(|it| match it.1 {
-                Ok(descriptor) => Some((it.0, descriptor)),
-                Err(_) => {
-                    debug!(
-                        "could not open device descriptor, bus={} address={}",
-                        it.0.bus_number(),
-                        it.0.address()
-                    );
-                    None
-                }
-            })
-            .filter(|it| {
-                if it.1.vendor_id() != vid || it.1.product_id() != pid {
+        (out, r#in): (u8, u8),
+        not: Option<DeviceId>,
+    ) -> Result<(Claimed, DeviceInfo), UsbError> {
+        let mut found: Vec<_> = nusb::list_devices()
+            .wait()?
+            .filter(|device| {
+                let ours = device.vendor_id() == vid
+                    && device.product_id() == pid
+                    && Some(device.id()) != not;
+                if !ours {
                     trace!(
-                        "skipping device on mismatch, pid={} vid={}",
-                        it.1.product_id(),
-                        it.1.vendor_id()
+                        "skipping device {:04x}:{:04x}",
+                        device.vendor_id(),
+                        device.product_id()
                     );
-                    false
-                } else {
-                    true
                 }
+                ours
             })
-            .collect())
-    }
+            .collect();
+        let found = match found.len() {
+            0 => return Err(UsbError::NotFound { vid, pid }),
+            1 => found.pop().unwrap(),
+            count => return Err(UsbError::TooMany { vid, pid, count }),
+        };
 
-    fn find_single_device(
-        context: &Context,
-        (vid, pid): (u16, u16),
-    ) -> Result<(Device<Context>, DeviceDescriptor), HantekUsbError> {
-        let mut devices = Self::find_devices(context, (vid, pid))?;
-
-        match devices.len() {
-            0 => Err(HantekUsbError::NoDeviceFound { vid, pid }),
-            1 => Ok(devices.pop().unwrap()),
-            _ => Err(HantekUsbError::TooManyDevicesFound {
-                vid,
-                pid,
-                instances: devices.len(),
+        // What the system has read of the device when it came: nothing is
+        // asked of the device for it.
+        let info = DeviceInfo {
+            vendor_id: vid,
+            product_id: pid,
+            bus: found.bus_id().to_string(),
+            address: found.device_address(),
+            speed: found.speed().and_then(|speed| match speed {
+                nusb::Speed::Low => Some(Speed::Low),
+                nusb::Speed::Full => Some(Speed::Full),
+                nusb::Speed::High => Some(Speed::High),
+                nusb::Speed::Super => Some(Speed::Super),
+                nusb::Speed::SuperPlus => Some(Speed::SuperPlus),
+                _ => None,
             }),
-        }
-    }
+            manufacturer: found.manufacturer_string().map(str::to_string),
+            product: found.product_string().map(str::to_string),
+        };
 
-    fn get_device_language(
-        handle: &DeviceHandle<Context>,
-        timeout: Duration,
-    ) -> Result<Option<Language>, HantekUsbError> {
-        handle
-            .read_languages(timeout)
-            .map(|mut languages| {
-                if languages.len() > 1 {
-                    trace!(
-                        "multiple languages available, choosing first. Number of languages={}",
-                        languages.len()
-                    )
+        let device = found.open().wait()?;
+        // macOS chooses a configuration only for a device some driver of its
+        // own takes, and none takes this one: until one is set it has no
+        // interface to claim. The device has one configuration.
+        if device.active_configuration().is_err()
+            && let Some(value) = device
+                .configurations()
+                .next()
+                .map(|c| c.configuration_value())
+        {
+            device.set_configuration(value).wait()?;
+        }
+        let numbers: Vec<u8> = device
+            .active_configuration()
+            .map_err(|error| UsbError::Other(error.to_string()))?
+            .interfaces()
+            .map(|it| it.interface_number())
+            .collect();
+        let mut first_error = None;
+        let mut interface = None;
+        for number in numbers {
+            match device.detach_and_claim_interface(number).wait() {
+                Ok(claimed) => {
+                    interface = Some(claimed);
+                    break;
                 }
-                languages.pop()
-            })
-            .map_err(|error| HantekUsbError::ReadLanguagesError { error })
-    }
-
-    // =========================================================================
-
-    pub fn get_manufacturer(&self) -> Result<String, HantekUsbError> {
-        if self.language.is_none() {
-            return Err(HantekUsbError::ManufacturerReadNoLanguageAvailable);
-        }
-
-        self.handle
-            .read_manufacturer_string(self.language.unwrap(), &self.descriptor, self.timeout)
-            .map_err(|error| HantekUsbError::ManufacturerReadUsbError { error })
-    }
-
-    pub fn get_product(&self) -> Result<String, HantekUsbError> {
-        if self.language.is_none() {
-            return Err(HantekUsbError::ProductReadNoLanguageAvailable);
-        }
-
-        self.handle
-            .read_product_string(self.language.unwrap(), &self.descriptor, self.timeout)
-            .map_err(|error| HantekUsbError::ProductReadUsbError { error })
-    }
-
-    pub fn claim(&mut self) -> Result<(), HantekUsbError> {
-        if let Some(already_claimed) = self.claimed_interface {
-            return Err(HantekUsbError::InterfaceAlreadyClaimed {
-                interface: already_claimed,
-            });
-        }
-
-        let mut errors = vec![];
-        for interface in self.config.interfaces() {
-            let try_claim = self.handle.claim_interface(interface.number());
-            if try_claim.is_ok() {
-                self.claimed_interface = Some(interface.number());
-                return Ok(());
-            } else {
-                errors.push((interface.number(), try_claim.err().unwrap()));
+                Err(error) => {
+                    debug!("can not claim the interface {}: {}", number, error);
+                    first_error.get_or_insert(error);
+                }
             }
         }
+        let Some(interface) = interface else {
+            return Err(first_error.map_or(UsbError::Other("no interface".to_string()), Into::into));
+        };
+        let ep_out = interface.endpoint::<Bulk, Out>(out)?;
+        let ep_in = interface.endpoint::<Bulk, In>(r#in)?;
 
-        Err(HantekUsbError::UsbInterfaceClaimError { errors })
-    }
-
-    pub fn release(&mut self) -> Result<(), HantekUsbError> {
-        match self.claimed_interface {
-            None => Ok(()),
-            Some(interface_number) => {
-                self.handle
-                    .release_interface(interface_number)
-                    .map_err(|error| HantekUsbError::UsbInterfaceReleaseError { error })?;
-                self.claimed_interface = None;
-                Ok(())
-            }
-        }
-    }
-
-    pub fn write(&mut self, endpoint: u8, buf: &[u8]) -> Result<usize, HantekUsbError> {
-        if self.claimed_interface.is_none() {
-            return Err(HantekUsbError::NoInterfaceClaimed);
-        }
-
-        self.handle
-            .write_bulk(endpoint, buf, self.timeout)
-            .map_err(|error| HantekUsbError::WriteError { error })
-    }
-
-    pub fn read(&mut self, endpoint: u8, buf: &mut [u8]) -> Result<usize, HantekUsbError> {
-        if self.claimed_interface.is_none() {
-            return Err(HantekUsbError::NoInterfaceClaimed);
-        }
-
-        self.handle
-            .read_bulk(endpoint, buf, self.timeout)
-            .map_err(|error| HantekUsbError::ReadError { error })
-    }
-
-    pub fn pid(&self) -> u16 {
-        self.descriptor.product_id()
-    }
-
-    pub fn vid(&self) -> u16 {
-        self.descriptor.vendor_id()
-    }
-
-    pub fn pretty_printed_device_info(&self) -> String {
-        format!(
-            "USB Bus={:03} Device={:03} ID={:04X}:{:04X} Speed={}\n\
-            manufacturer={}\n\
-            product={}",
-            self.device.bus_number(),
-            self.device.address(),
-            self.vid(),
-            self.pid(),
-            match self.device.speed() {
-                Speed::Unknown => "Unknown",
-                Speed::Low => "Low (1.5MPps)",
-                Speed::Full => "Full (12MBps)",
-                Speed::High => "High (480MBps)",
-                Speed::Super => "Super (5000MBps)",
-                Speed::SuperPlus => "SuperPlus (10000MBps)",
-                _ => "Unknown",
+        Ok((
+            Claimed {
+                ep_out,
+                ep_in,
+                interface,
+                device,
+                id: found.id(),
             },
-            self.get_manufacturer()
-                .unwrap_or_else(|_| "ERROR".to_string()),
-            self.get_product().unwrap_or_else(|_| "ERROR".to_string()),
-        )
+            info,
+        ))
+    }
+
+    pub(crate) fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    fn claimed(&mut self) -> Result<&mut Claimed, UsbError> {
+        self.claimed
+            .as_mut()
+            .ok_or_else(|| UsbError::Other("the device is not open".to_string()))
+    }
+
+    pub(crate) fn write(&mut self, buf: &[u8]) -> Result<usize, UsbError> {
+        let timeout = self.timeout;
+        let completion = self
+            .claimed()?
+            .ep_out
+            .transfer_blocking(Buffer::from(buf), timeout);
+        self.finish(completion)
+            .map(|completion| completion.actual_len)
+    }
+
+    pub(crate) fn read(&mut self, buf: &mut [u8]) -> Result<usize, UsbError> {
+        self.read_timeout(buf, self.timeout)
+    }
+
+    pub(crate) fn read_timeout(
+        &mut self,
+        buf: &mut [u8],
+        timeout: Duration,
+    ) -> Result<usize, UsbError> {
+        let ep_in = &mut self.claimed()?.ep_in;
+        // In whole packets only: a packet does not come in part.
+        let asked = buf.len().next_multiple_of(ep_in.max_packet_size());
+        let completion = ep_in.transfer_blocking(Buffer::new(asked), timeout);
+        let completion = self.finish(completion)?;
+        let data = &completion.buffer[..completion.actual_len];
+        let Some(buf_part) = buf.get_mut(..data.len()) else {
+            return Err(UsbError::Other(format!(
+                "the device sent {} bytes, {} were asked for",
+                data.len(),
+                buf.len()
+            )));
+        };
+        buf_part.copy_from_slice(data);
+        Ok(data.len())
+    }
+
+    /// The completion of a transfer, or what went wrong with it.
+    fn finish(&self, completion: Completion) -> Result<Completion, UsbError> {
+        match completion.status {
+            Ok(()) => Ok(completion),
+            // The device may have been unplugged in the middle of the
+            // transfer, the system need not say so: macOS tells of it with
+            // codes of its own. It is looked, as long as the system may take
+            // to have the device leave its list.
+            Err(error) => {
+                debug!("transfer failed: {:?}", error);
+                match UsbError::from(error) {
+                    UsbError::Io if self.leaves() => Err(UsbError::Disconnected),
+                    error => Err(error),
+                }
+            }
+        }
+    }
+
+    /// Whether the device is gone, or goes within [`GONE_WAIT`].
+    fn leaves(&self) -> bool {
+        let since = Instant::now();
+        loop {
+            if !self.is_present() {
+                return true;
+            }
+            if since.elapsed() >= GONE_WAIT {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Whether the device is still there as it was opened. Taken for so if
+    /// that can not be found out.
+    fn is_present(&self) -> bool {
+        let Some(claimed) = &self.claimed else {
+            return false;
+        };
+        nusb::list_devices()
+            .wait()
+            .map_or(true, |mut devices| devices.any(|it| it.id() == claimed.id))
+    }
+
+    /// Resets the device on the USB, and opens and claims it again: what
+    /// was opened is of no use after a reset. Opened again also when the
+    /// reset fails, which is told then.
+    #[cfg(not(windows))]
+    pub(crate) fn reset(&mut self) -> Result<(), UsbError> {
+        let Claimed {
+            ep_out,
+            ep_in,
+            interface,
+            device,
+            id,
+        } = self.claimed.take().ok_or(UsbError::Disconnected)?;
+        // macOS does not reset a device while an interface of it is claimed.
+        drop((ep_out, ep_in));
+        if let Err(error) = interface.release().wait() {
+            debug!("can not release the device for the reset: {}", error);
+        }
+        let reset = device.reset().wait();
+        drop(device);
+
+        // macOS has the device leave the bus and come again, as another
+        // device to it: the one that is leaving is not to be taken for it.
+        // On Linux it stays the same device.
+        let not = match reset {
+            Ok(()) if cfg!(target_os = "macos") => Some(id),
+            _ => None,
+        };
+        let since = Instant::now();
+        loop {
+            match Self::claim(self.ids, self.endpoints, not) {
+                Ok((claimed, info)) => {
+                    self.claimed = Some(claimed);
+                    self.info = info;
+                    return reset.map_err(Into::into);
+                }
+                Err(error) if since.elapsed() > RESET_COMEBACK => return Err(error),
+                Err(error) => trace!("waiting for the device after the reset: {}", error),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// WinUSB can not reset a device: its endpoints are reset instead, as
+    /// libusb does there.
+    #[cfg(windows)]
+    pub(crate) fn reset(&mut self) -> Result<(), UsbError> {
+        let claimed = self.claimed()?;
+        claimed.ep_out.cancel_all();
+        claimed.ep_in.cancel_all();
+        claimed.ep_out.clear_halt().wait()?;
+        claimed.ep_in.clear_halt().wait()?;
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self) -> Result<(), UsbError> {
+        if let Some(Claimed {
+            ep_out,
+            ep_in,
+            interface,
+            ..
+        }) = self.claimed.take()
+        {
+            // The interface can only be let go once nothing holds it.
+            drop((ep_out, ep_in));
+            interface.release().wait()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for UsbDevice {
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            debug!("can not release the device: {}", error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_info() {
+        let info = DeviceInfo {
+            vendor_id: 0x0483,
+            product_id: 0x2d42,
+            bus: "1".to_string(),
+            address: 12,
+            speed: Some(Speed::Full),
+            manufacturer: Some("Hantek".to_string()),
+            product: None,
+        };
+        assert_eq!(
+            info.to_string(),
+            "USB Bus=1 Device=012 ID=0483:2D42 Speed=Full (12 Mbit/s)\n\
+            manufacturer=Hantek\n\
+            product=unknown"
+        );
     }
 }

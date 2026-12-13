@@ -18,7 +18,7 @@ pub(crate) fn handle_shell(_parent: &Cli, s: &ShellCli) {
 }
 
 pub(crate) fn handle_print(_parent: &Cli, hantek: &mut Hantek2xx2) -> anyhow::Result<()> {
-    println!("{}", hantek.usb.pretty_printed_device_info());
+    println!("{}", hantek.device_info());
     Ok(())
 }
 

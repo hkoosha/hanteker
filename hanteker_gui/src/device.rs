@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use hanteker_lib::device::cfg::DeviceFunction;
-use hanteker_lib::device::usb::HantekUsbError;
 use hanteker_lib::models::hantek2xx2::{
     AwgReadback, DmmReading, FirmwarePatch, Hantek2xx2, Hantek2xx2Error, RawScopeSettings,
     RestartTiming, model_name,
@@ -373,7 +372,6 @@ struct Worker {
     /// Set once the device is left in order and the worker is gone.
     done: Arc<AtomicBool>,
     ctx: egui::Context,
-    usb: Option<rusb::Context>,
     device: Option<Hantek2xx2>,
     acquire: Acquire,
     /// How many of the next captures are not to be trusted: see
@@ -407,33 +405,6 @@ struct Worker {
     dmm_failing: bool,
 }
 
-fn is_timeout(error: &Hantek2xx2Error) -> bool {
-    matches!(
-        error,
-        Hantek2xx2Error::HantekUsbError {
-            error: HantekUsbError::ReadError {
-                error: rusb::Error::Timeout
-            },
-            ..
-        }
-    )
-}
-
-fn is_device_gone(error: &Hantek2xx2Error) -> bool {
-    use HantekUsbError::{ReadError, WriteError};
-    matches!(
-        error,
-        Hantek2xx2Error::HantekUsbError {
-            error: ReadError {
-                error: rusb::Error::NoDevice | rusb::Error::Io
-            } | WriteError {
-                error: rusb::Error::NoDevice | rusb::Error::Io
-            },
-            ..
-        }
-    )
-}
-
 impl Drop for Worker {
     /// Leaves the device in order when the worker ends, also when it ends
     /// with a panic: the device stays locked until it is told otherwise.
@@ -457,7 +428,6 @@ impl Worker {
             waiting,
             done,
             ctx,
-            usb: None,
             device: None,
             acquire: Acquire {
                 mode: AcquireMode::Stop,
@@ -694,25 +664,13 @@ impl Worker {
     }
 
     fn connect(&mut self) -> Result<(String, Option<RawScopeSettings>), String> {
-        if self.usb.is_none() {
-            let usb = rusb::Context::new().map_err(|e| format!("can not initialise USB: {}", e))?;
-            self.usb = Some(usb);
-        }
-        let usb = self.usb.as_ref().unwrap();
+        let mut device = Hantek2xx2::open(USB_TIMEOUT).map_err(|e| e.to_string())?;
 
-        let mut device = Hantek2xx2::open(usb, USB_TIMEOUT).map_err(|e| e.to_string())?;
-        device
-            .usb
-            .claim()
-            .map_err(|e| format!("can not claim the device: {}", e))?;
-
+        let usb_info = device.device_info();
         let info = format!(
             "{} {}",
-            device
-                .usb
-                .get_manufacturer()
-                .unwrap_or_else(|_| "Hantek".to_string()),
-            device.usb.get_product().unwrap_or_default(),
+            usb_info.manufacturer.as_deref().unwrap_or("Hantek"),
+            usb_info.product.as_deref().unwrap_or_default(),
         );
 
         // A program that was killed while it captured has left the device
@@ -850,7 +808,7 @@ impl Worker {
                 self.dmm_failing = false;
                 self.emit_news(Event::Dmm(reading));
             }
-            Err(error) if is_device_gone(&error) => self.fail(error),
+            Err(error) if error.is_device_gone() => self.fail(error),
             Err(error) => {
                 debug!("multimeter read failed: {}", error);
                 if !self.dmm_failing {
@@ -880,7 +838,7 @@ impl Worker {
                 debug!("can not unlock the device: {}", error);
             }
             self.locked = false;
-            if let Err(error) = device.usb.release() {
+            if let Err(error) = device.close() {
                 debug!("release failed: {}", error);
             }
         }
@@ -909,7 +867,7 @@ impl Worker {
     /// does; drops the device if it has gone away.
     fn fail(&mut self, error: Hantek2xx2Error) {
         let was_acquiring = self.acquiring();
-        let gone = is_device_gone(&error);
+        let gone = error.is_device_gone();
         self.acquire.mode = AcquireMode::Stop;
         self.emit(Event::Error(error.to_string()));
         // The device stays locked until it is told otherwise, and keeps the
@@ -998,7 +956,7 @@ impl Worker {
                     }
                 }
             }
-            Err(error) if is_timeout(&error) => self.tell_waiting(),
+            Err(error) if error.is_timeout() => self.tell_waiting(),
             Err(error) => self.fail(error),
         }
     }

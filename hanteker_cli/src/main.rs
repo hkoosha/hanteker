@@ -22,7 +22,8 @@ fn init_log(silent: u8, verbose: u8) {
         (s, _) if s > 2 => "",
         (_, 1) => "DEBUG",
         (_, v) if v >= 2 => "TRACE",
-        _ => "INFO",
+        // nusb tells at this level of every device it opens.
+        _ => "INFO,nusb=warn",
     };
 
     let mut builder = formatted_builder();
@@ -38,13 +39,11 @@ fn main() -> anyhow::Result<()> {
     if let Commands::Shell(sub) = &cli.sub_commands {
         handle_shell(&cli, sub);
     } else {
-        let context = rusb::Context::new()?;
-        let mut hantek = Hantek2xx2::open(&context, Duration::from_millis(cli.timeout))?;
-        hantek.usb.claim()?;
+        let mut hantek = Hantek2xx2::open(Duration::from_millis(cli.timeout))?;
         let cmd_result = handle_usb_command(&cli, &mut hantek);
-        let release_result = hantek.usb.release();
+        let close_result = hantek.close();
         cmd_result?;
-        release_result?;
+        close_result?;
     }
 
     Ok(())
